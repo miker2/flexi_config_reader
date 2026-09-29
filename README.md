@@ -512,6 +512,75 @@ bazel test --config=sanitize //...
 The two flag lists are declared separately (in `CMakeLists.txt` and `.bazelrc`) and
 `scripts/check_sanitizer_flags.py` fails CI if they ever differ.
 
+#### Code coverage
+
+Coverage is collected through Bazel, with either compiler:
+
+```
+bazel coverage --config=coverage //...
+genhtml -o coverage-html "$(bazel info output_path)/_coverage/_coverage_report.dat"
+```
+
+Only `//src` and `//include` are instrumented; coverage of the tests themselves, or of the
+dependencies, is not what the report is about.
+
+gcc and clang collect coverage by different means — gcov data versus LLVM profile data — and the
+two use different collectors. `--config=coverage` handles gcc as written, and macOS selects the
+LLVM path on its own, being clang-only. On Linux the compiler comes from `CC`/`CXX`, which a
+bazelrc cannot see, so building with clang there needs the LLVM path named explicitly:
+
+```
+bazel coverage --config=coverage --config=coverage-llvm //...
+```
+
+That path runs `llvm-profdata` and `llvm-cov` by name, so both must be on `PATH` — the LLVM
+packages install versioned names such as `llvm-profdata-17`, so symlink or alias them.
+
+CI runs the same commands on every push to `main` — after the merge, not on each pull request,
+because the question it answers ("what does the suite miss?") is about `main`, and an
+instrumented build is slow. The `coverage` job runs once per compiler, publishes the HTML report
+and the raw `.lcov` tracefile as build artifacts kept for 90 days, and prints the totals on the
+run's summary page. It can also be run by hand against a branch from the Actions tab, or with
+`gh workflow run "CI Linux" --ref <branch>`.
+
+##### Coverage from a CMake build
+
+`CFG_COVERAGE=ON` instruments a CMake build for anyone not using Bazel. It picks the flags from
+the compiler — `--coverage` for gcc, `-fprofile-instr-generate -fcoverage-mapping` for clang —
+and forces `-O0 -g`, because optimized code reports counts against lines the source does not
+have:
+
+```
+cmake -S . -B build/coverage -G Ninja -DCFG_COVERAGE=ON -DENABLE_CLANG_TIDY=OFF
+cmake --build build/coverage
+```
+
+Unlike Bazel's `--instrumentation_filter`, this instruments everything that gets compiled,
+dependencies included, so the filtering moves to the reporting step.
+
+With gcc, the counters land beside the object files and `lcov` collects them:
+
+```
+TEST_DIR=env ctest --test-dir build/coverage
+lcov --capture --directory build/coverage --output-file coverage.lcov \
+     --include "$PWD/src/*" --include "$PWD/include/*"
+genhtml -o coverage-html coverage.lcov
+```
+
+With clang, each test writes an LLVM profile at exit, so give `LLVM_PROFILE_FILE` a `%p` to keep
+the runs from overwriting each other, then merge them and name every test binary:
+
+```
+LLVM_PROFILE_FILE="$PWD/build/coverage/profraw/%p.profraw" TEST_DIR=env ctest --test-dir build/coverage
+llvm-profdata merge -sparse build/coverage/profraw/*.profraw -o coverage.profdata
+llvm-cov show build/coverage/tests/config_parse_test \
+    $(ls build/coverage/tests/*_test | tail -n +2 | sed 's/^/-object /') \
+    -instr-profile=coverage.profdata -format=html -output-dir=coverage-html \
+    -ignore-filename-regex='_deps|/usr/|tests/'
+```
+
+The Bazel path remains the one CI runs, and is the one to reach for when the two disagree.
+
 #### Pre-commit hooks
 
 Bazel `BUILD` and `.bzl` files are checked with [buildifier](https://github.com/bazelbuild/buildtools).
