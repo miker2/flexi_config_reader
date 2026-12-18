@@ -2,6 +2,8 @@
 
 #include <memory>
 #include <span>
+#include <string>
+#include <unordered_set>
 
 #include "flexi_cfg/config/classes.h"
 
@@ -47,6 +49,16 @@ auto mergeNestedMaps(const types::CfgMap& cfg1, const types::CfgMap& cfg2) -> ty
 auto structFromReference(std::shared_ptr<types::ConfigReference>& ref,
                          const std::shared_ptr<types::ConfigProto>& proto)
     -> std::shared_ptr<types::ConfigStruct>;
+
+/// \brief Records `origin` on every node in `cfg` that was parsed out of one of `sources`.
+///
+/// This is how an `include` statement gets into the provenance of the values it pulled in: the
+/// file a node came from is in `node->source`, but nothing in the node says which line of which
+/// other file asked for that file. Called once per include, with `sources` holding the files that
+/// include brought in, so a file included in turn accumulates one entry per level and its values
+/// report the whole path back to the root.
+void tagIncludeOrigins(const types::CfgMap& cfg, const std::unordered_set<std::string>& sources,
+                       const types::BasePtr& origin);
 
 /// \brief Replaces all uses of the VARs in 'ref_vars' within 'input'
 /// \param[in] input - The string to replace VARs in

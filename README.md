@@ -319,6 +319,51 @@ See [`config_example3.cfg`](examples/config_example3.cfg) and [`config_example5.
 
 ## Extras
 
+### Tracing where a value came from
+
+`Reader::dump` writes each entry with the file and line it was defined on, followed by the chain
+of steps that brought it there, read from the nearest cause outwards:
+
+```
+a = 0  # config_example10.cfg:3 (from config_example10.cfg:2 <- config_example10.cfg:10)
+```
+
+That is: defined on line 3, contributed by the proto on line 2, reached through the `reference` on
+line 10. A location is only ever named once per chain -- several steps can share a line, and
+repeating it would say nothing new.
+
+An `include` is a step like any other, so a value from an included file names the statement that
+pulled its file in, at every level of a nested include:
+
+```
+num_from_env3 = 333  # env/env_example3.cfg:2 (from env/env_example2.cfg:1 <- config_example13.cfg:2)
+```
+
+Read outwards: the value is on line 2 of `env_example3.cfg`, which `env_example2.cfg` included on
+its line 1, which `config_example13.cfg` included on its line 2.
+
+`struct`, `proto` and `reference` headers can carry the same comment, which says where the shape of
+the config comes from -- in particular which `reference` produced a given struct. It is off by
+default, since a location on every header makes a dump substantially noisier:
+
+```cpp
+cfg.dump(std::cout, flexi_cfg::DumpOptions{.show_header_source = true});
+```
+
+```
+struct front {  # config_example9.cfg:7 (from config_example9.cfg:18)
+    struct left {  # config_example9.cfg:8 (from config_example9.cfg:7 <- config_example9.cfg:18)
+        name = front  # config_example9.cfg:18 (from config_example9.cfg:7 <- config_example9.cfg:9)
+    }
+}
+```
+
+`struct front` is the proto declared on line 7, instantiated by the `reference` on line 18.
+
+`DumpOptions` also has `show_source`, on by default, which controls the comment on values, and
+`base_indent`, the indentation level the top of the tree is rendered at. `show_source` and
+`show_header_source` cover disjoint sets of lines, so headers can be annotated on their own.
+
 ### JSON Output
 
 When interfacing with other systems and tools that don't support FlexiConfig natively it's often helpful to have a JSON representation of the fully materialized FlexiConfig tree. To export a config to a JSON string, you can use one of the following options:

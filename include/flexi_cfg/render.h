@@ -24,6 +24,13 @@ namespace flexi_cfg {
 struct DumpOptions {
   /// Append `  # <source>:<line>` to each value. Reproduces the old PRINT_SRC=1 behaviour.
   bool show_source{true};
+  /// Append the same comment to `struct`, `proto` and `reference` headers.
+  ///
+  /// Independent of `show_source`, which covers values: the two name disjoint sets of lines, so
+  /// headers alone give a map of where the shape of the config comes from, without the values
+  /// crowding it. Off by default -- a location on every header makes a dump substantially
+  /// noisier, and a dump is usually read for its values.
+  bool show_header_source{false};
   /// The indentation level the top of the rendered tree sits at. The node's own position in the
   /// tree it was parsed from has no say in this.
   std::size_t base_indent{0};
@@ -76,30 +83,58 @@ auto put_number(OutputIt out, std::size_t value) -> OutputIt {
 /// followed by ` (from <a> <- <b>)` for the node's origin chain.
 ///
 /// Mirrors `loc()`, including which origins it leaves out: any that points back at the node's own
-/// location, and consecutive repeats of the same location, neither of which add information. Kept
-/// in step with that function -- the two have to agree, since `loc()` still backs the location
-/// text in exception and log messages.
+/// location, and any location already named earlier in the chain. Kept in step with that function
+/// -- the two have to agree, since `loc()` still backs the location text in exception and log
+/// messages.
+///
+/// The chain is a list of places to look, ordered from the nearest cause outwards, so naming one
+/// of them twice adds nothing. Repeats are not only consecutive: two separate nodes can each
+/// carry the same cause -- a reference variable and a proto variable both from the same included
+/// file, say -- and their origins meet in one chain with other entries in between.
+///
+/// Keeping only the first occurrence of each location needs no bookkeeping container, which
+/// matters here because this is the allocation-free path. An origin is skipped when an *earlier*
+/// origin names the same location, whether or not that earlier one was itself emitted: if it was
+/// emitted the location is already shown, and if it was skipped then something earlier still
+/// carries that same location and was emitted.
 template <typename OutputIt>
 auto put_loc(OutputIt out, const config::types::ConfigBase& cfg) -> OutputIt {
   out = put(out, cfg.source);
   out = put(out, ':');
   out = put_number(out, cfg.line);
 
-  const config::types::ConfigBase* last = nullptr;
-  for (const auto& origin : cfg.origins) {
-    if (same_loc(*origin, cfg) || (last != nullptr && same_loc(*origin, *last))) {
+  bool shown_any = false;
+  for (auto it = cfg.origins.begin(); it != cfg.origins.end(); ++it) {
+    const auto& origin = **it;
+    if (same_loc(origin, cfg) || std::any_of(cfg.origins.begin(), it, [&origin](const auto& prev) {
+          return same_loc(*prev, origin);
+        })) {
       continue;
     }
-    out = put(out, last == nullptr ? " (from " : " <- ");
-    out = put(out, origin->source);
+    out = put(out, shown_any ? " <- " : " (from ");
+    out = put(out, origin.source);
     out = put(out, ':');
-    out = put_number(out, origin->line);
-    last = origin.get();
+    out = put_number(out, origin.line);
+    shown_any = true;
   }
-  if (last != nullptr) {
+  if (shown_any) {
     out = put(out, ')');
   }
   return out;
+}
+
+/// \brief Closes a struct-like header: ` {`, the optional source comment, then the newline.
+///
+/// Shared by all three header kinds so the comment cannot drift between them.
+template <typename OutputIt>
+auto open_body(OutputIt out, const config::types::ConfigBase& cfg, const DumpOptions& opts)
+    -> OutputIt {
+  out = put(out, " {");
+  if (opts.show_header_source) {
+    out = put(out, "  # ");
+    out = put_loc(out, cfg);
+  }
+  return put(out, '\n');
 }
 
 [[nodiscard]] inline auto is_struct_like(const config::types::ConfigBase& cfg) -> bool {
@@ -209,7 +244,7 @@ auto render_node(OutputIt out, const config::types::ConfigBase* cfg, const DumpO
       out = indent(out, depth);
       out = put(out, "struct ");
       out = put(out, node.name);
-      out = put(out, " {\n");
+      out = open_body(out, node, opts);
 #if DEBUG_CLASSES
       out = indent(out, depth);
       out = put(out, "-- ");
@@ -226,7 +261,7 @@ auto render_node(OutputIt out, const config::types::ConfigBase* cfg, const DumpO
       out = indent(out, depth);
       out = put(out, "proto ");
       out = put(out, node.name);
-      out = put(out, " {\n");
+      out = open_body(out, node, opts);
 #if DEBUG_CLASSES
       out = indent(out, depth);
       out = put(out, "-- ");
@@ -245,7 +280,7 @@ auto render_node(OutputIt out, const config::types::ConfigBase* cfg, const DumpO
       out = put(out, node.proto);
       out = put(out, " as ");
       out = put(out, node.name);
-      out = put(out, " {\n");
+      out = open_body(out, node, opts);
 #if DEBUG_CLASSES
       out = indent(out, depth);
       out = put(out, "-- ");

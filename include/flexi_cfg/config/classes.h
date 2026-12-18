@@ -3,6 +3,7 @@
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 
+#include <algorithm>
 #include <any>
 #include <iosfwd>
 #include <iterator>
@@ -74,20 +75,25 @@ class ConfigBase {
   [[nodiscard]] auto loc() const -> std::string {
     std::string s = fmt::format("{}:{}", source, line);
     // Only report origins that add information: skip any that point back at this node's own
-    // location, and collapse consecutive repeats of the same location.
+    // location, and keep only the first mention of any other location. See
+    // `render_detail::put_loc`, which has to produce the same text, for why first-occurrence needs
+    // no bookkeeping.
     const auto same_loc = [](const ConfigBase& a, const ConfigBase& b) -> bool {
       return a.line == b.line && a.source == b.source;
     };
-    const ConfigBase* last = nullptr;
-    for (const auto& origin : origins) {
-      if (same_loc(*origin, *this) || (last != nullptr && same_loc(*origin, *last))) {
+    bool shown_any = false;
+    for (auto it = origins.begin(); it != origins.end(); ++it) {
+      const auto& origin = **it;
+      if (same_loc(origin, *this) ||
+          std::any_of(origins.begin(), it,
+                      [&same_loc, &origin](const auto& prev) { return same_loc(*prev, origin); })) {
         continue;
       }
-      fmt::format_to(std::back_inserter(s), "{}{}:{}", last == nullptr ? " (from " : " <- ",
-                     origin->source, origin->line);
-      last = origin.get();
+      fmt::format_to(std::back_inserter(s), "{}{}:{}", shown_any ? " <- " : " (from ",
+                     origin.source, origin.line);
+      shown_any = true;
     }
-    if (last != nullptr) {
+    if (shown_any) {
       s += ")";
     }
     return s;
