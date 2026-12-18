@@ -313,6 +313,33 @@ TEST_P(FileInput, ConfigReaderParseRootDir) {
   EXPECT_NO_THROW(flexi_cfg::Parser::parse(GetParam(), baseDir()));
 }
 
+TEST_P(FileInput, EveryHeaderHasALocation) {
+  // `show_header_source` has nothing to report unless every struct, proto and reference node is
+  // stamped at parse time, and a node that was missed shows up as ':0' rather than as an error.
+  // Plain structs were exactly that case, so this sweeps all of them rather than a chosen few.
+  flexi_cfg::logger::setLevel(flexi_cfg::logger::Severity::CRITICAL);
+  auto cfg = flexi_cfg::Parser::parse(baseDir() / GetParam());
+
+  std::stringstream ss;
+  cfg.dump(ss, flexi_cfg::DumpOptions{.show_source = false, .show_header_source = true});
+
+  std::string line;
+  std::size_t headers = 0;
+  while (std::getline(ss, line)) {
+    if (line.find(" {  # ") == std::string::npos) {
+      continue;
+    }
+    ++headers;
+    EXPECT_THAT(line, testing::Not(testing::HasSubstr(":0")))
+        << "unstamped header in " << GetParam();
+  }
+  // A config with no struct-like node at all would pass the loop vacuously; most examples have
+  // one, so only let that happen where the file really is flat.
+  if (headers == 0) {
+    EXPECT_THAT(ss.str(), testing::Not(testing::HasSubstr("{")));
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(ConfigParse, FileInput, testing::ValuesIn(filenameGenerator()));
 
 TEST(ConfigParse, ConfigRoot) {
@@ -337,8 +364,45 @@ TEST(ConfigParse, LocationReporting) {
   const auto config_path = (base_path / "config_example13.cfg").string();
   const auto expected_loc2 = std::filesystem::absolute(base_path / "env/env_example2.cfg").string();
 
-  EXPECT_THAT(output, testing::HasSubstr(fmt::format("var_ref1 = \"test\"  # {}:1 (from {}:5)", expected_loc1, config_path)));
-  EXPECT_THAT(output, testing::HasSubstr(fmt::format("var_ref2 = \"test\"  # {}:2 (from {}:6)", expected_loc2, config_path)));
+  // Each chain now ends with the `include` that pulled the file in: the lookup on line 5 reaches a
+  // value in env_example1.cfg, and line 1 is what put that file in the config at all.
+  EXPECT_THAT(output,
+              testing::HasSubstr(fmt::format("var_ref1 = \"test\"  # {}:1 (from {}:5 <- {}:1)",
+                                             expected_loc1, config_path, config_path)));
+  EXPECT_THAT(output,
+              testing::HasSubstr(fmt::format("var_ref2 = \"test\"  # {}:2 (from {}:6 <- {}:2)",
+                                             expected_loc2, config_path, config_path)));
+
+  // Reached directly rather than through a lookup, the include statement is the only origin.
+  EXPECT_THAT(output, testing::HasSubstr(fmt::format("key1 = \"test\"  # {}:1 (from {}:1)",
+                                                     expected_loc1, config_path)));
+  EXPECT_THAT(output, testing::HasSubstr(fmt::format("key2 = \"test\"  # {}:2 (from {}:2)",
+                                                     expected_loc2, config_path)));
+}
+
+TEST(ConfigParse, NestedIncludeReportsTheWholePath) {
+  setLevel(flexi_cfg::logger::Severity::INFO);
+  auto cfg = flexi_cfg::Parser::parse(baseDir() / "config_example13.cfg");
+
+  std::stringstream ss;
+  cfg.dump(ss);
+  const std::string output = ss.str();
+
+  // config_example13.cfg:2 includes env_example2.cfg, whose own line 1 includes env_example3.cfg.
+  // Knowing only that a value came from env_example3.cfg leaves the reader to search the tree for
+  // the line to edit; the chain names every step of the way back to the root.
+  const auto& base_path = baseDir();
+  const auto env2 = std::filesystem::absolute(base_path / "env/env_example2.cfg").string();
+  const auto env3 = std::filesystem::absolute(base_path / "env/env_example3.cfg").string();
+  const auto config_path = (base_path / "config_example13.cfg").string();
+
+  EXPECT_THAT(output, testing::HasSubstr(
+                          fmt::format("val_from_env3 = \"nested_relative_include_works\"  # {}:1 "
+                                      "(from {}:1 <- {}:2)",
+                                      env3, env2, config_path)));
+  EXPECT_THAT(output,
+              testing::HasSubstr(fmt::format("num_from_env3 = 333  # {}:2 (from {}:1 <- {}:2)",
+                                             env3, env2, config_path)));
 }
 
 TEST(ConfigParse, ProtoLocationReporting) {
@@ -685,11 +749,22 @@ TEST(ConfigParse, LocSkipsRedundantOrigins) {
   value->origins = {at(5, "a.cfg"), at(5, "a.cfg")};
   EXPECT_EQ(value->loc(), "a.cfg:5");
 
-  // Self entries are dropped and consecutive repeats collapse, but genuine origins keep their
+  // Self entries are dropped and repeats collapse, but genuine origins keep their
   // order. The same line in a different file is a genuine origin.
   value->origins = {at(9, "b.cfg"), at(9, "b.cfg"), at(5, "a.cfg"),
                     at(9, "b.cfg"), at(5, "b.cfg"), at(2, "a.cfg")};
   EXPECT_EQ(value->loc(), "a.cfg:5 (from b.cfg:9 <- b.cfg:5 <- a.cfg:2)");
+
+  // A repeat is dropped however far from its first mention it sits. Two separate nodes can carry
+  // the same cause -- both from the same included file, say -- and their origins land in one
+  // chain with unrelated entries in between; the chain is a list of places to look, so naming one
+  // of them twice adds nothing.
+  value->origins = {at(2, "a.cfg"), at(9, "b.cfg"), at(7, "c.cfg"), at(2, "a.cfg")};
+  EXPECT_EQ(value->loc(), "a.cfg:5 (from a.cfg:2 <- b.cfg:9 <- c.cfg:7)");
+
+  // Only the first mention survives, so the order is the order of first appearance.
+  value->origins = {at(9, "b.cfg"), at(2, "a.cfg"), at(9, "b.cfg")};
+  EXPECT_EQ(value->loc(), "a.cfg:5 (from b.cfg:9 <- a.cfg:2)");
 }
 
 TEST(ConfigVisitor, JsonConfigVisitor) {

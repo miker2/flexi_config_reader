@@ -12,6 +12,8 @@
 #include <range/v3/view/set_algorithm.hpp>
 #include <regex>
 #include <span>
+#include <string>
+#include <unordered_set>
 
 #include "flexi_cfg/config/actions.h"
 #include "flexi_cfg/config/classes.h"
@@ -151,6 +153,63 @@ void resolveListElements(const std::shared_ptr<types::ConfigList>& list, const s
   }
 }
 
+namespace {
+/// \brief The recursive half of `tagIncludeOrigins`.
+///
+/// `seen` guards against tagging a node twice should the same node ever be reachable by two
+/// routes; appending the same origin repeatedly would stutter the location text.
+void tagIncludeOriginsImpl(const types::BasePtr& node,
+                           const std::unordered_set<std::string>& sources,
+                           const types::BasePtr& origin,
+                           std::unordered_set<const types::ConfigBase*>& seen) {
+  if (node == nullptr || !seen.insert(node.get()).second) {
+    return;
+  }
+  if (sources.contains(node->source)) {
+    node->origins.push_back(origin);
+  }
+  // Unlike tagProtoOrigins, this descends into references as well. That tagging had to stop at a
+  // reference because the origin it pushed was the reference itself, which owns the nodes being
+  // tagged -- a cycle, and a leak. `origin` here is a standalone node created for the include
+  // statement; it owns nothing, so nothing below it can own it back.
+  switch (node->type) {
+    case types::Type::kReference: {
+      for (const auto& kv : dynamic_pointer_cast<types::ConfigReference>(node)->ref_vars) {
+        tagIncludeOriginsImpl(kv.second, sources, origin, seen);
+      }
+      [[fallthrough]];
+    }
+    case types::Type::kStruct:
+    case types::Type::kStructInProto:
+    case types::Type::kProto: {
+      for (const auto& kv : dynamic_pointer_cast<types::ConfigStructLike>(node)->data) {
+        tagIncludeOriginsImpl(kv.second, sources, origin, seen);
+      }
+      break;
+    }
+    case types::Type::kList: {
+      for (const auto& e : dynamic_pointer_cast<types::ConfigList>(node)->data) {
+        tagIncludeOriginsImpl(e, sources, origin, seen);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+}  // namespace
+
+void tagIncludeOrigins(const types::CfgMap& cfg, const std::unordered_set<std::string>& sources,
+                       const types::BasePtr& origin) {
+  if (sources.empty()) {
+    return;
+  }
+  std::unordered_set<const types::ConfigBase*> seen;
+  for (const auto& kv : cfg) {
+    tagIncludeOriginsImpl(kv.second, sources, origin, seen);
+  }
+}
+
 auto structFromReference(std::shared_ptr<types::ConfigReference>& ref,
                          const std::shared_ptr<types::ConfigProto>& proto)
     -> std::shared_ptr<types::ConfigStruct> {
@@ -159,6 +218,10 @@ auto structFromReference(std::shared_ptr<types::ConfigReference>& ref,
 
   // First, create the new struct based on the reference data.
   auto struct_out = std::make_shared<types::ConfigStruct>(ref->name);
+  // The struct's shape is the proto's, so the proto's declaration is its own location, and the
+  // reference that instantiated it is an origin -- the same reading the values it contributes get.
+  struct_out->line = proto->line;
+  struct_out->source = proto->source;
   // Populate origins for the new struct
   struct_out->origins = proto->origins; // Inherit origins from proto
   struct_out->origins.push_back(ref); // Add the reference itself to origins
@@ -650,6 +713,12 @@ auto unflatten(const std::span<std::string> keys, const types::CfgMap& cfg) -> t
 
   auto new_struct = std::make_shared<types::ConfigStruct>(keys.back());
   new_struct->data = cfg;
+  // A struct implied by a flat key is not written down anywhere, so it takes its location from
+  // the entry that implied it -- the first, where several share the key, that being the line
+  // which brought the struct into being.
+  if (!cfg.empty() && cfg.begin()->second != nullptr) {
+    inheritLocationIfMissing(*new_struct, *cfg.begin()->second);
+  }
   return unflatten(keys.subspan(0, keys.size() - 1), {{keys.back(), new_struct}});
 }
 
@@ -683,6 +752,10 @@ void unflatten(const std::string& flat_key, types::CfgMap& cfg) {
     // The key doesn't exist in our map. We need to create a new struct and add it to the map.
     logger::debug("Creating key '{}'", head);
     auto new_struct = std::make_shared<types::ConfigStruct>(head);
+    // As above: the flat key being unflattened is the only record of where this struct came from.
+    if (const auto& implied_by = cfg.at(flat_key); implied_by != nullptr) {
+      inheritLocationIfMissing(*new_struct, *implied_by);
+    }
     cfg[head] = new_struct;
     // Extract the map from our new struct and assign its address to our pointer.
     next_cfg = &(new_struct->data);
