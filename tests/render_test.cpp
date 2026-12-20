@@ -59,6 +59,20 @@ auto nestedCfg() -> flexi_cfg::Reader {
   return flexi_cfg::Parser::parseFromString(NESTED_CFG, "nested.cfg");
 }
 
+constexpr std::string_view PROTO_CFG = R"(proto shape {
+  size = $SIZE
+}
+
+reference shape as big {
+  $SIZE = 10
+}
+)";
+
+auto protoCfg() -> flexi_cfg::Reader {
+  flexi_cfg::logger::setLevel(flexi_cfg::logger::Severity::CRITICAL);
+  return flexi_cfg::Parser::parseFromString(PROTO_CFG, "proto.cfg");
+}
+
 TEST(RenderTest, ShowSourceOn) {
   const auto cfg_ = nestedCfg();
   const auto out = dumpToString(cfg_, flexi_cfg::DumpOptions{.show_source = true});
@@ -189,6 +203,81 @@ TEST(RenderTest, LegacyShimsAgreeWithTheRenderer) {
   oss << node;
   EXPECT_EQ(oss.str(), fmt::format("{}", node));
   EXPECT_EQ(oss.str(), fmt::format("{}", flexi_cfg::Dump{node, flexi_cfg::DumpOptions{}}));
+}
+
+TEST(RenderTest, HeaderSourceOffByDefault) {
+  const auto cfg_ = nestedCfg();
+  // The default has to stay what it was: a location on every header is a lot of extra text, and
+  // existing callers rendered without one.
+  const auto out = dumpToString(cfg_, flexi_cfg::DumpOptions{});
+  EXPECT_THAT(out, testing::HasSubstr("struct outer {\n"));
+  EXPECT_THAT(out, testing::HasSubstr("struct inner {\n"));
+}
+
+TEST(RenderTest, HeaderSourceOn) {
+  const auto cfg_ = nestedCfg();
+  const auto out = dumpToString(cfg_, flexi_cfg::DumpOptions{.show_header_source = true});
+  // Each header names the line it is declared on, at whatever depth.
+  EXPECT_THAT(out, testing::HasSubstr("struct outer {  # nested.cfg:3\n"));
+  EXPECT_THAT(out, testing::HasSubstr("struct middle {  # nested.cfg:6\n"));
+  EXPECT_THAT(out, testing::HasSubstr("struct inner {  # nested.cfg:9\n"));
+  // Values keep theirs, since show_source is still on.
+  EXPECT_THAT(out, testing::HasSubstr("c = 3  # nested.cfg:10\n"));
+}
+
+TEST(RenderTest, HeaderSourceIsIndependentOfShowSource) {
+  const auto cfg_ = nestedCfg();
+  // Headers alone: a map of where the config's shape comes from, without the values crowding it.
+  const auto out =
+      dumpToString(cfg_, flexi_cfg::DumpOptions{.show_source = false, .show_header_source = true});
+  EXPECT_THAT(out, testing::HasSubstr("struct outer {  # nested.cfg:3\n"));
+  EXPECT_THAT(out, testing::HasSubstr("c = 3\n"));
+  EXPECT_THAT(out, testing::Not(testing::HasSubstr("c = 3  #")));
+}
+
+TEST(RenderTest, HeaderSourceCarriesTheOriginChain) {
+  const auto cfg_ = protoCfg();
+  const auto out = dumpToString(cfg_, flexi_cfg::DumpOptions{.show_header_source = true});
+  // A struct built from a reference is the case the header location matters most for: without it
+  // there is nothing in the dump to say which `reference` line produced this struct. The proto is
+  // declared on line 1 and instantiated on line 5.
+  EXPECT_THAT(out, testing::HasSubstr("struct big {  # proto.cfg:1 (from proto.cfg:5)\n"));
+}
+
+TEST(RenderTest, HeaderSourceAgreesAcrossOstreamAndFmt) {
+  const auto cfg_ = nestedCfg();
+  const Probe probe(cfg_);
+  const auto& node = probe.getCfgMap().at("outer");
+  const flexi_cfg::DumpOptions opts{.show_header_source = true};
+
+  std::ostringstream oss;
+  oss << flexi_cfg::Dump{node, opts};
+  EXPECT_EQ(oss.str(), fmt::format("{}", flexi_cfg::Dump{node, opts}));
+  EXPECT_THAT(oss.str(), testing::HasSubstr("struct outer {  # nested.cfg:3\n"));
+}
+
+TEST(RenderTest, ChainAgreesWithLoc) {
+  namespace types = flexi_cfg::config::types;
+  const auto at = [](std::size_t line, const std::string& source) -> types::BasePtr {
+    auto v = std::make_shared<types::ConfigValue>("1", types::Type::kNumber);
+    v->line = line;
+    v->source = source;
+    return v;
+  };
+
+  // The renderer writes the chain through an output iterator and `loc()` builds a string; the two
+  // are separate implementations that have to produce the same text, since `loc()` still backs
+  // location text in exception and log messages. Repeats, consecutive or not, are where they
+  // would most easily part company.
+  auto value = at(5, "a.cfg");
+  value->origins = {at(2, "a.cfg"), at(9, "b.cfg"), at(2, "a.cfg"),
+                    at(5, "a.cfg"), at(9, "b.cfg"), at(7, "c.cfg")};
+
+  types::CfgMap cfg_map;
+  cfg_map["k"] = value;
+  const auto rendered = fmt::format("{}", flexi_cfg::Dump{cfg_map, flexi_cfg::DumpOptions{}});
+  EXPECT_EQ(rendered, fmt::format("k = 1  # {}\n", value->loc()));
+  EXPECT_EQ(rendered, "k = 1  # a.cfg:5 (from a.cfg:2 <- b.cfg:9 <- c.cfg:7)\n");
 }
 
 TEST(RenderTest, NullNodeRendersAsNull) {

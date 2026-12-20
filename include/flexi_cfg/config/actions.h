@@ -452,6 +452,40 @@ struct action<ONCEk> {
   }
 };
 
+/// \brief Pushes the `include` statement onto the origins of everything it brought in.
+///
+/// A node records the file it was parsed from, but nothing in it says which line of which other
+/// file asked for that file -- and for a deep include tree the file name alone is often not
+/// enough to find the line to edit. `known_files` is the set from before the nested parse, so the
+/// difference names the files this include is responsible for. Nested includes resolve
+/// innermost-first, so each level appends its own statement and the chain comes out ordered from
+/// the nearest include outwards, matching how origins read everywhere else.
+template <typename ActionInput>
+void recordIncludeOrigin(const ActionInput& in, ActionData& out,
+                         const std::unordered_set<std::filesystem::path, path_hash>& known_files) {
+  std::unordered_set<std::string> added;
+  for (const auto& file : out.all_files) {
+    if (!known_files.contains(file)) {
+      added.insert(file.string());
+    }
+  }
+  if (added.empty()) {
+    return;
+  }
+  // Origins are only ever read for their source and line, so a bare value node carrying the
+  // statement text is enough to stand for the include. It owns nothing, which is what keeps it
+  // safe to hang off nodes anywhere in the tree.
+  auto origin = std::make_shared<types::ConfigValue>(in.string(), types::Type::kString);
+  origin->line = in.position().line;
+  origin->source = in.position().source;
+  // `includes` precedes `config_fields` in the grammar, so an include is always at the top level
+  // of a file and never inside an open struct: everything the nested parse produced has already
+  // landed in `cfg_res`.
+  for (const auto& cfg : out.cfg_res) {
+    helpers::tagIncludeOrigins(cfg, added, origin);
+  }
+}
+
 struct base_include_action {
   template <typename ActionInput>
   static void apply(const ActionInput& in, ActionData& out) {
@@ -519,10 +553,14 @@ struct base_include_action {
               in.position());
         }
       }
+      // Snapshot the known files, so that afterwards the difference is exactly what this
+      // include pulled in: the file itself, plus everything it included in turn.
+      const auto known_files = out.all_files;
       out.all_files.insert(cfg_file);
       logger::debug("Begin nested parse: {}", cfg_file.string());
       internal::parseNestedCore<grammar, action, control>(in.position(), include_file, out);
       logger::debug("End nested parse: {}", cfg_file.string());
+      recordIncludeOrigin(in, out, known_files);
     } catch (const std::system_error& e) {
       throw peg::parse_error(fmt::format("Include error: {}", e.what()), in.position());
     }
@@ -791,10 +829,17 @@ struct action<REF_VARDEF> {
 
 template <>
 struct action<STRUCTs> {
-  static void apply0(ActionData& out) {
+  template <typename ActionInput>
+  static void apply(const ActionInput& in, ActionData& out) {
     types::Type struct_type = out.in_proto ? types::Type::kStructInProto : types::Type::kStruct;
     CONFIG_ACTION_DEBUG("struct {} - type: {}", out.keys.back(), struct_type);
-    out.objects.push_back(std::make_shared<types::ConfigStruct>(out.keys.back(), struct_type));
+    auto obj = std::make_shared<types::ConfigStruct>(out.keys.back(), struct_type);
+    // A struct is declared somewhere just as much as a proto or a reference is, and that is the
+    // only record of where the shape of the config comes from; `DumpOptions::show_header_source`
+    // has nothing to print without it.
+    obj->line = in.position().line;
+    obj->source = in.position().source;
+    out.objects.push_back(obj);
     out.depth++;
     CONFIG_ACTION_DEBUG("Depth is now {}", out.depth);
     CONFIG_ACTION_DEBUG("length of objects is: {}", out.objects.size());
