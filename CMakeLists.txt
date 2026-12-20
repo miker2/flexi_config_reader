@@ -24,6 +24,32 @@ if(CFG_SANITIZE)
   message(STATUS "Enabling AddressSanitizer + UndefinedBehaviorSanitizer")
 endif()
 
+# Also set before any dependency is fetched: a translation unit has to be both
+# compiled and linked with the instrumentation, so the flags have to be in place
+# before any target is declared.
+option(CFG_COVERAGE "Build with coverage instrumentation." OFF)
+if(CFG_COVERAGE)
+  # gcc and clang record coverage by different means, so the flags are not
+  # interchangeable: gcov counters written beside the object files, versus an
+  # LLVM profile written at exit plus a mapping section in the binary.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # -fprofile-abs-path puts absolute paths in the .gcno notes, so gcov and
+    # lcov resolve sources the same way no matter which directory they run in.
+    set(_cfg_coverage_flags --coverage -fprofile-abs-path)
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(_cfg_coverage_flags -fprofile-instr-generate -fcoverage-mapping)
+  else()
+    message(FATAL_ERROR
+      "CFG_COVERAGE supports gcc and clang; this is ${CMAKE_CXX_COMPILER_ID}.")
+  endif()
+  # Optimization folds and reorders lines, which makes per-line counts report
+  # against lines the source does not have. Coverage is only read off an
+  # unoptimized build, so force -O0 rather than let the build type undo it.
+  add_compile_options(${_cfg_coverage_flags} -O0 -g)
+  add_link_options(${_cfg_coverage_flags})
+  message(STATUS "Enabling coverage instrumentation for ${CMAKE_CXX_COMPILER_ID}")
+endif()
+
 include(${CMAKE_SOURCE_DIR}/cmake/colours.cmake)
 include(${CMAKE_SOURCE_DIR}/cmake/add_clang_format.cmake)
 set(CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake/modules)
