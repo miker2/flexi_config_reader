@@ -726,6 +726,97 @@ TEST(ConfigParse, ExpressionSelfReferenceIsReported) {
                flexi_cfg::config::CyclicReferenceException);
 }
 
+TEST(ConfigParse, DiamondIncludeSharesOneProto) {
+  setLevel(flexi_cfg::logger::Severity::CRITICAL);
+  // config_example21.cfg and the file it includes both pull in the same proto with '[once]'. One
+  // declaration, reached twice -- not a duplicate. Guards the duplicate-proto check against
+  // firing on a perfectly ordinary include graph.
+  const auto cfg = flexi_cfg::Parser::parse(baseDir() / "config_example21.cfg");
+  EXPECT_EQ(cfg.getValue<int>("direct.large.size"), 100);
+  EXPECT_EQ(cfg.getValue<std::string>("direct.large.name"), "large");
+  EXPECT_EQ(cfg.getValue<int>("via_mid.small.size"), 1);
+  EXPECT_EQ(cfg.getValue<std::string>("via_mid.small.name"), "small");
+}
+
+TEST(ConfigParse, DuplicateProtoIsReported) {
+  setLevel(flexi_cfg::logger::Severity::CRITICAL);
+  // Closing a top-level struct starts a fresh `cfg_res` entry, so two declarations of the same
+  // proto land in separate maps and the parse-time duplicate check in `action<PROTO>` -- which
+  // only ever sees one map -- does not see them. They used to reach the proto lookup table, where
+  // the second simply replaced the first and its keys were gone with no diagnostic at any level.
+  constexpr std::string_view cfg_str = R"(struct foo {
+  proto bar {
+    a = 1
+  }
+}
+
+struct foo {
+  proto bar {
+    c = 1
+  }
+}
+)";
+  EXPECT_THROW(flexi_cfg::Parser::parseFromString(cfg_str, "dup.cfg"),
+               flexi_cfg::config::DuplicateKeyException);
+}
+
+TEST(ConfigParse, DuplicateProtoErrorNamesBothDeclarations) {
+  setLevel(flexi_cfg::logger::Severity::CRITICAL);
+  // The whole point of the error is to say where to look, so the message has to carry both
+  // locations -- the surviving declaration alone would send the reader to the wrong one.
+  constexpr std::string_view cfg_str = R"(struct foo {
+  proto bar {
+    a = 1
+  }
+}
+
+struct foo {
+  proto bar {
+    c = 1
+  }
+}
+)";
+  try {
+    flexi_cfg::Parser::parseFromString(cfg_str, "dup.cfg");
+    FAIL() << "expected a DuplicateKeyException";
+  } catch (const flexi_cfg::config::DuplicateKeyException& e) {
+    const std::string what = e.what();
+    EXPECT_THAT(what, testing::HasSubstr("foo.bar"));
+    EXPECT_THAT(what, testing::HasSubstr("dup.cfg:2"));
+    EXPECT_THAT(what, testing::HasSubstr("dup.cfg:8"));
+  }
+}
+
+TEST(ConfigParse, SameProtoNameUnderDifferentParentsIsFine) {
+  setLevel(flexi_cfg::logger::Severity::CRITICAL);
+  // Protos are keyed by their flattened name, so the same leaf name under two different parents
+  // is not a duplicate. Guards the fix against over-reaching.
+  constexpr std::string_view cfg_str = R"(struct alpha {
+  proto p {
+    a = $A
+  }
+}
+
+struct beta {
+  proto p {
+    b = $B
+  }
+}
+
+struct use {
+  reference alpha.p as x {
+    $A = 1
+  }
+  reference beta.p as y {
+    $B = 2
+  }
+}
+)";
+  const auto cfg = flexi_cfg::Parser::parseFromString(cfg_str, "distinct.cfg");
+  EXPECT_EQ(cfg.getValue<int>("use.x.a"), 1);
+  EXPECT_EQ(cfg.getValue<int>("use.y.b"), 2);
+}
+
 TEST(ConfigParse, ProtoOriginLocationReporting) {
   setLevel(flexi_cfg::logger::Severity::INFO);
   // A proto needs a location of its own: structFromReference lists the proto in the origins of
