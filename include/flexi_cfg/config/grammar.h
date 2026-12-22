@@ -96,17 +96,17 @@ struct TRUE : TAO_PEGTL_KEYWORD("true") {};
 struct FALSE : TAO_PEGTL_KEYWORD("false") {};
 struct BOOLEAN : peg::sor<TRUE, FALSE> {};
 
-struct STRING : peg::seq<peg::one<'"'>, peg::plus<peg::not_one<'"'>>, peg::one<'"'>> {};
+struct DQUOTE : peg::one<'"'> {};
+struct STRING_BODY : peg::plus<peg::not_one<'"', '\n'>> {};
+struct STRING : peg::if_must<DQUOTE, STRING_BODY, DQUOTE> {};
 
-struct EXPRESSION : peg::seq<Eo, math::expression, Ec> {};
+struct EXPRESSION : peg::if_must<Eo, math::expression, Ec> {};
 
 template <typename Element>
 struct LIST_CONTENT_ : peg::list_tail<Element, peg::seq<COMMA, TAIL>, peg::space> { using element = Element; };
 
 template <typename Content>
-// TODO: Figure out how to support 'peg::if_must<>' here instead of 'peg::seq<>' so that we can get
-// a better error message.
-struct LIST_ : peg::seq<SBo, TAIL, peg::opt<Content>, TAIL, SBc> {
+struct LIST_ : peg::if_must<SBo, TAIL, peg::opt<Content>, TAIL, SBc> {
   using begin = SBo;
   using end = SBc;
   using element = typename Content::element;
@@ -157,23 +157,28 @@ struct REF_VARDEF : peg::seq<VAR, KVs, peg::sor<VALUE, PARENTNAMEk>, TAIL> {};
 
 // A 'FULLPAIR' is a flattened key followed by a limited set of "value" options
 struct FULLPAIR : peg::seq<FLAT_KEY, peg::opt<pd<OVERRIDEk>>, KVs, KV_NOMINAL, TAIL> {};
-struct PAIR : peg::seq<KEY, peg::opt<pd<OVERRIDEk>>, KVs, KV_NOMINAL, TAIL> {};
+// The condition carries a lookahead for '.', so a flat key is rejected before the `must` arms.
+// Without it `not_at<PAIR>` in `config_fields` raises instead of simply not matching: a `must`
+// inside `at`/`not_at` still throws, which is the trap that makes `if_must` awkward here.
+struct PAIR
+    : peg::if_must<peg::seq<KEY, peg::not_at<peg::one<'.'>>>, peg::opt<pd<OVERRIDEk>>, KVs,
+                   KV_NOMINAL, TAIL> {};
 struct PROTO_PAIR : peg::seq<KEY, KVs, peg::sor<PROTO_VALUE, VAR>, TAIL> {};
 
 // A rule for defining struct-like objects
 template <typename Start, typename Content>
-struct STRUCT_LIKE : peg::seq<Start, peg::if_must<CBo, TAIL, Content, CBc, TAIL>> {};
+struct STRUCT_LIKE : peg::seq<Start, peg::must<CBo, TAIL, Content, CBc, TAIL>> {};
 
-struct REFs : peg::seq<REFk, SP, FLAT_KEY, SP, ASk, SP, KEY> {};
+struct REFs : peg::if_must<REFk, SP, FLAT_KEY, SP, ASk, SP, KEY> {};
 struct REFc : peg::star<peg::sor<REF_VARDEF, REF_ADDKVP>> {};
 struct REFERENCE : STRUCT_LIKE<REFs, REFc> {};
 
 struct PROTOc;
-struct PROTOs : peg::seq<PROTOk, SP, KEY> {};
+struct PROTOs : peg::if_must<PROTOk, SP, KEY> {};
 struct PROTO : STRUCT_LIKE<PROTOs, PROTOc> {};
 
 struct STRUCTc;
-struct STRUCTs : peg::seq<STRUCTk, SP, KEY> {};
+struct STRUCTs : peg::if_must<STRUCTk, SP, KEY> {};
 struct STRUCT : STRUCT_LIKE<STRUCTs, STRUCTc> {};
 
 // Special definition of a struct contained in a proto
@@ -217,6 +222,11 @@ struct grammar : peg::seq<CONFIG, peg::eolf> {};
 template <typename>
 inline constexpr const char* error_message = nullptr;
 
+// `opt<R>` succeeds whether or not R matches, so it can never be the rule that raises. It still
+// needs a message to satisfy `must_if`'s static_assert when it sits inside a `must<>`.
+template <typename R>
+inline constexpr auto error_message<peg::opt<R>> = "unreachable: 'opt' never fails";
+
 // clang-format off
 template <> inline constexpr auto error_message<CBc> = "expected a closing '}'";
 template <> inline constexpr auto error_message<LIST> = "invalid list in 'struct'";
@@ -226,6 +236,17 @@ template <> inline constexpr auto error_message<PROTO_LIST> = "invalid list in '
 template <> inline constexpr auto error_message<PROTO_LIST_CONTENT> = "invalid list in 'proto'";
 template <> inline constexpr auto error_message<PROTO_LIST_ELEMENT> = "invalid element in proto list";
 template <> inline constexpr auto error_message<SBc> = "expected a closing ']'";
+template <> inline constexpr auto error_message<KVs> = "expected '=' after the key";
+template <> inline constexpr auto error_message<KV_NOMINAL> = "expected a value after '='";
+template <> inline constexpr auto error_message<DQUOTE> = "unterminated string: expected a closing double-quote";
+template <> inline constexpr auto error_message<STRING_BODY> = "an empty string is not a valid value";
+template <> inline constexpr auto error_message<Ec> = "expected a closing '}}' for the expression";
+template <> inline constexpr auto error_message<math::expression> = "invalid mathematical expression";
+template <> inline constexpr auto error_message<CBo> = "expected an opening '{'";
+template <> inline constexpr auto error_message<ASk> = "expected the keyword 'as' in a reference";
+template <> inline constexpr auto error_message<SP> = "expected a space";
+template <> inline constexpr auto error_message<KEY> = "expected a name (lowercase letter, then letters, digits or '_')";
+template <> inline constexpr auto error_message<FLAT_KEY> = "expected the name of a proto to reference";
 template <> inline constexpr auto error_message<grammar> = "Invalid config file found!";
 
 template <> inline constexpr auto error_message<PROTOc> = "expected a proto-pair, struct or reference";
