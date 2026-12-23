@@ -180,6 +180,28 @@ INSTANTIATE_TEST_SUITE_P(ConfigException, DuplicateKeys,
                          testing::Combine(testing::ValuesIn(structLikes()),
                                           testing::ValuesIn(structLikes())));
 
+TEST(ConfigException, DuplicateProtoAcrossIncludes) {
+  // Each included file is valid on its own and the parse-time duplicate check only ever sees one
+  // of them, so this used to parse with the second declaration quietly replacing the first.
+  const auto in_file = std::filesystem::path(EXAMPLE_DIR) / "invalid" / "config_dup_proto.cfg";
+  EXPECT_THROW(flexi_cfg::Parser::parse(in_file), flexi_cfg::config::DuplicateKeyException);
+
+  // The message has to name both declarations; the surviving one alone points at the wrong file.
+  try {
+    flexi_cfg::Parser::parse(in_file);
+    FAIL() << "expected a DuplicateKeyException";
+  } catch (const flexi_cfg::config::DuplicateKeyException& e) {
+    const std::string what = e.what();
+    EXPECT_THAT(what, testing::HasSubstr("foo.bar"));
+    EXPECT_THAT(what, testing::HasSubstr("config_dup_proto_a.cfg:3"));
+    EXPECT_THAT(what, testing::HasSubstr("config_dup_proto_b.cfg:3"));
+    // Origin chains name the include that pulled each file in, which is what turns "these two
+    // files clash" into "this line of this file pulled in the clashing declaration".
+    EXPECT_THAT(what, testing::HasSubstr("config_dup_proto.cfg:5"));
+    EXPECT_THAT(what, testing::HasSubstr("config_dup_proto.cfg:6"));
+  }
+}
+
 TEST(ConfigException, InvalidKeyException) {
   {
     const std::string_view invalid_key_reference =

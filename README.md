@@ -116,6 +116,17 @@ also a nested struct (which also contains a contrete key and a variable key `key
 This `proto` does not add anything to the configuration parameters as is. It must be `reference`d in order to
 turn it into a concrete `struct` of data.
 
+A `proto` may only be declared once. Declaring the same one twice -- in two included files, or in one file
+that declares the same enclosing `struct` twice -- is an error naming both declarations, rather than the two
+being merged:
+
+```
+Duplicate proto 'foo.bar' declared at a.cfg:3 (from main.cfg:5) and b.cfg:3 (from main.cfg:6).
+Merging protos is not supported; declare it once, or give the two different names.
+```
+
+Each location names the declaration and, where the file was included, the `include` that pulled it in.
+
 #### Variable
 
 Keys within a `proto` (or any `struct` nested within a `proto`) may be assigned a "variable" which will be resolved later as explained below. A variable begins with a `$` and is followed by a variable name matching `[A-Z0-9_]+`. The variable name may optionally be enclosed in a set of curly braces (e.g. `{...}`).

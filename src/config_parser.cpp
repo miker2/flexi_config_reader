@@ -208,7 +208,20 @@ auto Parser::flattenAndFindProtos(const config::types::CfgMap& in, const std::st
     const auto struct_like = dynamic_pointer_cast<config::types::ConfigStructLike>(e.second);
     if (struct_like != nullptr) {
       if (struct_like->type == config::types::Type::kProto) {
-        protos_[new_name] = dynamic_pointer_cast<config::types::ConfigProto>(struct_like);
+        auto proto = dynamic_pointer_cast<config::types::ConfigProto>(struct_like);
+        // Closing a top-level struct starts a fresh `cfg_res` entry, so two declarations of the
+        // same proto arrive in separate maps -- whether they came from two includes or from one
+        // file declaring the same struct twice. `action<PROTO>` only ever sees a single map, so
+        // its duplicate check does not fire. Plain assignment here would drop the first proto
+        // from the lookup table, and since references resolve against this table rather than the
+        // merged tree, the earlier declaration's keys would vanish with no diagnostic at all.
+        if (const auto it = protos_.find(new_name); it != protos_.end() && it->second != proto) {
+          THROW_EXCEPTION(config::DuplicateKeyException,
+                          "Duplicate proto '{}' declared at {} and {}. Merging protos is not "
+                          "supported; declare it once, or give the two different names.",
+                          new_name, it->second->loc(), proto->loc());
+        }
+        protos_[new_name] = std::move(proto);
       }
       flattened = flattenAndFindProtos(struct_like->data, new_name, flattened);
     } else {
