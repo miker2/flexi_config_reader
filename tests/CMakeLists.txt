@@ -173,3 +173,26 @@ target_include_directories(render_test PRIVATE
 
 add_clang_format(render_test)
 gtest_discover_tests(render_test)
+
+################################################################################
+# One suite per GitHub issue; see the header of regression_test.cpp for the
+# DISABLED_ convention.
+add_executable(
+  regression_test
+  regression_test.cpp
+  )
+
+target_link_libraries(
+  regression_test
+  flexi_cfg
+  taocpp::pegtl
+  gtest_main
+  gmock_main
+  )
+
+target_include_directories(regression_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/include/
+  )
+
+add_clang_format(regression_test)
+gtest_discover_tests(regression_test)
