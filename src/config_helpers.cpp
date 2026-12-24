@@ -5,11 +5,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
-#include <range/v3/algorithm/find.hpp>
-#include <range/v3/range/conversion.hpp>
 #include <range/v3/view/drop_last.hpp>
-#include <range/v3/view/map.hpp>
-#include <range/v3/view/set_algorithm.hpp>
 #include <regex>
 #include <span>
 #include <string>
@@ -64,44 +60,37 @@ auto checkForErrors(const types::CfgMap& cfg1, const types::CfgMap& cfg2, const 
   return dict_count == 2;  // All good if both are dictionaries (for now);
 }
 
-/* Merge dictionaries recursively and keep all nested keys combined between the two dictionaries.
- * Any key/value pairs that already exist in the leaves of cfg1 will be overwritten by the same
- * key/value pairs from cfg2. */
-auto mergeNestedMaps(const types::CfgMap& cfg1, const types::CfgMap& cfg2) -> types::CfgMap {
-  // Get sorted keys from both configs
-  auto keys1 = cfg1 | ranges::views::keys | ranges::to<std::vector<std::string>>;
-  auto keys2 = cfg2 | ranges::views::keys | ranges::to<std::vector<std::string>>;
-  std::sort(keys1.begin(), keys1.end());
-  std::sort(keys2.begin(), keys2.end());
-
-  const auto common_keys = ranges::views::set_intersection(keys1, keys2);
-
-  for (const auto& k : common_keys) {
-    checkForErrors(cfg1, cfg2, k);
-  }
-
-  // This over-writes the top level keys in dict1 with dict2. If there are
-  // nested dictionaries, we need to handle these appropriately.
-  types::CfgMap cfg_out{};
-  std::copy(std::begin(cfg1), std::end(cfg1), std::inserter(cfg_out, cfg_out.end()));
-  std::copy(std::begin(cfg2), std::end(cfg2), std::inserter(cfg_out, cfg_out.end()));
-  for (const auto& el : cfg_out) {
-    const auto& key = el.first;
-    if (ranges::find(std::begin(common_keys), std::end(common_keys), key) !=
-        std::end(common_keys)) {
-      // Find any values in the top-level keys that are also dictionaries.
-      // Call this function recursively.
-      if (isStructLike(cfg1.at(key)) && isStructLike(cfg2.at(key))) {
-        // This means that both the element found in `cfg_out[key]` and those in `cfg1[key]` and
-        // `cfg2[key]` are all struct-like elements. We need to convert them all so we can operate
-        // on them.
-        dynamic_pointer_cast<types::ConfigStructLike>(cfg_out[key])->data =
-            mergeNestedMaps(dynamic_pointer_cast<types::ConfigStructLike>(cfg1.at(key))->data,
-                            dynamic_pointer_cast<types::ConfigStructLike>(cfg2.at(key))->data);
-      }
+void mergeNestedMapsInto(types::CfgMap& dst, const types::CfgMap& src) {
+  // Validate every shared key before changing anything, in sorted order, so a config with several
+  // conflicts at this level reports the same one it always has.
+  std::vector<std::string> common_keys;
+  for (const auto& kv : src) {
+    if (dst.contains(kv.first)) {
+      common_keys.push_back(kv.first);
     }
   }
+  std::sort(common_keys.begin(), common_keys.end());
+  for (const auto& k : common_keys) {
+    checkForErrors(dst, src, k);
+  }
 
+  // Keys new to `dst` are appended in `src`'s order. A shared key keeps `dst`'s node, which
+  // `checkForErrors` has established is a struct-like of the same type as `src`'s, and the two are
+  // merged recursively.
+  for (const auto& kv : src) {
+    const auto it = dst.find(kv.first);
+    if (it == dst.end()) {
+      dst.insert(kv);
+    } else if (isStructLike(it->second) && isStructLike(kv.second)) {
+      mergeNestedMapsInto(dynamic_pointer_cast<types::ConfigStructLike>(it->second)->data,
+                          dynamic_pointer_cast<types::ConfigStructLike>(kv.second)->data);
+    }
+  }
+}
+
+auto mergeNestedMaps(const types::CfgMap& cfg1, const types::CfgMap& cfg2) -> types::CfgMap {
+  types::CfgMap cfg_out = cfg1;
+  mergeNestedMapsInto(cfg_out, cfg2);
   return cfg_out;
 }
 
