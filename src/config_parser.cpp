@@ -90,19 +90,18 @@ auto mergeNested(const std::vector<flexi_cfg::config::types::CfgMap>& in)
     return {};
   }
 
-  // This whole function is quite inefficient, but it works, which is a start:
-
   // Start with the first element:
   flexi_cfg::config::types::CfgMap squashed_cfg = in[0];
 
-  // Accumulate all of the other elements of the vector into the CfgMap.
+  // Accumulate all of the other elements of the vector into the CfgMap, in place. Each element is
+  // walked once; the accumulated map is never copied.
   for (const auto& cfg : ranges::views::tail(in)) {
     flexi_cfg::logger::trace(
         "======= Working on merging: =======\n{}\n"
         "++++++++++++++ and ++++++++++++++++\n{}",
         fmt::join(squashed_cfg, "\n"), fmt::join(cfg, "\n"));
 
-    squashed_cfg = flexi_cfg::config::helpers::mergeNestedMaps(squashed_cfg, cfg);
+    flexi_cfg::config::helpers::mergeNestedMapsInto(squashed_cfg, cfg);
 
     flexi_cfg::logger::trace(
         "++++++++++++ result +++++++++++++++\n{}\n"
