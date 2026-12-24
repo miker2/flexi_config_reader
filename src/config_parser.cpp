@@ -148,11 +148,9 @@ auto Parser::parseFromString(std::string_view cfg_string, std::string_view sourc
 }
 
 auto Parser::resolveConfig(config::ActionData& state) -> const config::types::CfgMap& {
-  config::types::CfgMap flat{};
   for (const auto& e : state.cfg_res) {
-    flat = flattenAndFindProtos(e, "", flat);
+    collectProtos(e, "");
   }
-  logger::debug("Flattened: \n {}", fmt::join(flat, "\n "));
 
   logger::debug("Protos: \n  {}", fmt::join(protos_ | ranges::views::keys, "\n  "));
 
@@ -200,8 +198,7 @@ auto Parser::resolveConfig(config::ActionData& state) -> const config::types::Cf
   return cfg_data_;
 }
 
-auto Parser::flattenAndFindProtos(const config::types::CfgMap& in, const std::string& base_name,
-                                  config::types::CfgMap flattened) -> config::types::CfgMap {
+void Parser::collectProtos(const config::types::CfgMap& in, const std::string& base_name) {
   for (const auto& e : in) {
     const auto new_name = utils::join({base_name, e.first}, ".");
     const auto struct_like = dynamic_pointer_cast<config::types::ConfigStructLike>(e.second);
@@ -222,12 +219,9 @@ auto Parser::flattenAndFindProtos(const config::types::CfgMap& in, const std::st
         }
         protos_[new_name] = std::move(proto);
       }
-      flattened = flattenAndFindProtos(struct_like->data, new_name, flattened);
-    } else {
-      flattened[new_name] = e.second;
+      collectProtos(struct_like->data, new_name);
     }
   }
-  return flattened;
 }
 
 void Parser::resolveReferences(config::types::CfgMap& cfg_map, const std::string& base_name,

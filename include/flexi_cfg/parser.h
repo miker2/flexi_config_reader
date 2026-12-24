@@ -25,8 +25,10 @@ class Parser {
 
   auto resolveConfig(config::ActionData& state) -> const config::types::CfgMap&;
 
-  auto flattenAndFindProtos(const config::types::CfgMap& in, const std::string& base_name,
-                            config::types::CfgMap flattened = {}) -> config::types::CfgMap;
+  /// \brief Walk through CfgMap and record every proto in `protos_`, keyed by its full name.
+  /// \param[in] in - the map to search, recursively
+  /// \param[in] base_name - full name of the struct holding `in` ("" at the top level)
+  void collectProtos(const config::types::CfgMap& in, const std::string& base_name);
 
   /// \brief Walk through CfgMap and find all references. Convert them to structs
   /// \param[in/out] cfg_map
