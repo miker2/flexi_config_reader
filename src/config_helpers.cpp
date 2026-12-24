@@ -6,7 +6,6 @@
 #include <map>
 #include <memory>
 #include <range/v3/view/drop_last.hpp>
-#include <regex>
 #include <span>
 #include <string>
 #include <unordered_set>
@@ -287,34 +286,85 @@ auto replaceVarInStr(std::string input, const types::RefMap& ref_vars,
     return std::nullopt;
   }
 
-  auto out = std::move(input);
-  // Find instances of 'ref_vars' in 'input' and replace.
-  for (const auto& rkv : ref_vars) {
-    const auto& rk = rkv.first;
-    auto rv = dynamic_pointer_cast<types::ConfigValue>(rkv.second);
-    // Only continue if the k/v pair contains a value (i.e. not a kValueLookup or kVar)
-    if (rv == nullptr) {
-      logger::trace(" -- rK: {} is of type {} and does not contain a string. Skipping...", rk,
-                    rkv.second->type);
+  // A single left-to-right scan for '$NAME' and '${NAME}', where NAME follows the VAR grammar: an
+  // upper case letter, then any of 'A-Z', '0-9' and '_'.
+  //
+  // '${NAME}' must name a variable exactly. For '$NAME', the longest defined variable wins, so
+  // '$FOOBAR' is the variable '$FOOBAR', never '$FOO' followed by "BAR" (#182), and '$FOOZ' is left
+  // alone when only '$FOO' exists. The one exception: when the whole run of name characters is not
+  // a variable, a '_' may end the name early, so '$V0_suffix' and '$SHOULD_PASS' can still mean
+  // '$V0' and '$SHOULD' followed by text, as they always have.
+  //
+  // A variable that is not defined in `ref_vars`, or whose definition is not a value, is left as
+  // written so later stages can resolve it or report it.
+  const auto is_name_char = [](char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+  };
+  const auto value_of = [&ref_vars](const std::string& key) -> std::shared_ptr<types::ConfigValue> {
+    const auto it = ref_vars.find(key);
+    return it != ref_vars.end() ? dynamic_pointer_cast<types::ConfigValue>(it->second) : nullptr;
+  };
+  std::string out;
+  out.reserve(input.size());
+  std::vector<std::string> used;
+  std::size_t pos = 0;
+  while (pos < input.size()) {
+    const auto dollar = input.find('$', pos);
+    out.append(input, pos, dollar == std::string::npos ? std::string::npos : dollar - pos);
+    if (dollar == std::string::npos) {
+      break;
+    }
+    const bool braced = dollar + 1 < input.size() && input[dollar + 1] == '{';
+    const auto name_begin = dollar + (braced ? 2 : 1);
+    auto name_end = name_begin;
+    if (name_begin < input.size() && input[name_begin] >= 'A' && input[name_begin] <= 'Z') {
+      while (name_end < input.size() && is_name_char(input[name_end])) {
+        ++name_end;
+      }
+    }
+    const bool closed = name_end < input.size() && input[name_end] == '}';
+    if (name_end == name_begin || (braced && !closed)) {
+      // Not a variable at all: keep the '$' and carry on after it.
+      out.push_back('$');
+      pos = dollar + 1;
       continue;
     }
-    logger::debug("v: {}, rk: {}, rv: {}", out, rk, rkv.second);
 
-    // Strip off any leading or trailing quotes from the replacement value. If the replacement
-    // value is not a string, this is a no-op.
-    const auto replacement = utils::trim(rv->value, "\\\"");
-    const auto before = out;
-    // Look for `rk` (escape leading '$') in `out` and replace them with 'replacement'
-    out = std::regex_replace(out, std::regex(std::string("\\").append(rk)), replacement);
-    // Turn the $VAR version into ${VAR} in case that is used within a string as well. Throw
-    // in escape characters as this will be used in a regular expression.
-    const auto bracket_var = std::regex_replace(rk, std::regex("\\$(.+)"), R"(\$\{$1\})");
-    logger::debug("v: {}, rk: {}, rv: {}", out, bracket_var, rkv.second);
-    out = std::regex_replace(out, std::regex(bracket_var), replacement);
-    logger::debug("out: {}", out);
-    if (used_vars != nullptr && out != before) {
-      used_vars->push_back(rk);
+    auto key = std::string("$").append(input, name_begin, name_end - name_begin);
+    auto rv = value_of(key);
+    auto token_end = braced ? name_end + 1 : name_end;
+    if (!braced && !ref_vars.contains(key)) {
+      // Fall back to the longest shorter name that ends just before a '_'.
+      for (auto end = name_end - 1; rv == nullptr && end > name_begin; --end) {
+        if (input[end] == '_') {
+          auto shorter = std::string("$").append(input, name_begin, end - name_begin);
+          if (auto shorter_rv = value_of(shorter); shorter_rv != nullptr) {
+            key = std::move(shorter);
+            rv = std::move(shorter_rv);
+            token_end = end;
+          }
+        }
+      }
     }
+    if (rv == nullptr) {
+      logger::trace(" -- '{}' is not a value in the reference vars. Leaving it as is.",
+                    input.substr(dollar, token_end - dollar));
+      out.append(input, dollar, token_end - dollar);
+    } else {
+      // Strip off any leading or trailing quotes from the replacement value. If the replacement
+      // value is not a string, this is a no-op.
+      out.append(utils::trim(rv->value, "\\\""));
+      used.push_back(std::move(key));
+    }
+    pos = token_end;
+  }
+  logger::debug("out: {}", out);
+
+  if (used_vars != nullptr) {
+    // Each variable is reported once, in `ref_vars` order, however often and wherever it was used.
+    std::sort(used.begin(), used.end());
+    used.erase(std::unique(used.begin(), used.end()), used.end());
+    used_vars->insert(used_vars->end(), used.begin(), used.end());
   }
   return out;
 }
