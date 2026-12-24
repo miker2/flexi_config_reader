@@ -76,12 +76,16 @@ void mergeNestedMapsInto(types::CfgMap& dst, const types::CfgMap& src) {
   // Keys new to `dst` are appended in `src`'s order. A shared key keeps `dst`'s node, which
   // `checkForErrors` has established is a struct-like of the same type as `src`'s, and the two are
   // merged recursively.
+  // NOTE: Only `contains`, `at` and `operator[]` are used on `dst`: they are hash lookups, whereas
+  // `ordered_map::find` and `insert` also scan the whole key order to build an iterator.
   for (const auto& kv : src) {
-    const auto it = dst.find(kv.first);
-    if (it == dst.end()) {
-      dst.insert(kv);
-    } else if (isStructLike(it->second) && isStructLike(kv.second)) {
-      mergeNestedMapsInto(dynamic_pointer_cast<types::ConfigStructLike>(it->second)->data,
+    if (!dst.contains(kv.first)) {
+      dst[kv.first] = kv.second;
+      continue;
+    }
+    const auto& existing = dst.at(kv.first);
+    if (isStructLike(existing) && isStructLike(kv.second)) {
+      mergeNestedMapsInto(dynamic_pointer_cast<types::ConfigStructLike>(existing)->data,
                           dynamic_pointer_cast<types::ConfigStructLike>(kv.second)->data);
     }
   }
