@@ -279,6 +279,96 @@ auto structFromReference(std::shared_ptr<types::ConfigReference>& ref,
   return struct_out;
 }
 
+namespace {
+// Variable substitution in strings, expressions and value lookups: one left-to-right scan for
+// '$NAME' and '${NAME}', where NAME follows the VAR grammar: an upper case letter, then any of
+// 'A-Z', '0-9' and '_'.
+//
+// '${NAME}' must name a variable exactly. For '$NAME', the longest defined variable wins, so
+// '$FOOBAR' is the variable '$FOOBAR', never '$FOO' followed by "BAR" (#182), and '$FOOZ' is left
+// alone when only '$FOO' exists. The one exception: when the whole run of name characters is not
+// a variable, a '_' may end the name early, so '$V0_suffix' and '$SHOULD_PASS' can still mean
+// '$V0' and '$SHOULD' followed by text, as they always have.
+//
+// A variable that is not defined in `ref_vars`, or whose definition is not a value, is left as
+// written so later stages can resolve it or report it.
+
+/// \brief Where a '$NAME' or '${NAME}' token sits in the input.
+struct VarToken {
+  std::size_t name_begin;  ///< First character of NAME.
+  std::size_t name_end;    ///< One past the last character of NAME.
+  std::size_t token_end;   ///< One past the token, including any closing '}'.
+  bool braced;
+};
+
+auto isVarNameChar(char c) -> bool {
+  return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+/// \brief Reads the token starting at the '$' found at `dollar`.
+/// \return The token, or nothing if the '$' does not start a variable.
+auto scanVar(const std::string& input, std::size_t dollar) -> std::optional<VarToken> {
+  const bool braced = dollar + 1 < input.size() && input[dollar + 1] == '{';
+  const auto name_begin = dollar + (braced ? 2 : 1);
+  auto name_end = name_begin;
+  if (name_begin < input.size() && input[name_begin] >= 'A' && input[name_begin] <= 'Z') {
+    while (name_end < input.size() && isVarNameChar(input[name_end])) {
+      ++name_end;
+    }
+  }
+  const bool closed = name_end < input.size() && input[name_end] == '}';
+  if (name_end == name_begin || (braced && !closed)) {
+    return std::nullopt;
+  }
+  return VarToken{.name_begin = name_begin,
+                  .name_end = name_end,
+                  .token_end = braced ? name_end + 1 : name_end,
+                  .braced = braced};
+}
+
+/// \brief The value `key` is defined as, or null if it is undefined or not a value.
+auto refVarValue(const types::RefMap& ref_vars, const std::string& key)
+    -> std::shared_ptr<types::ConfigValue> {
+  const auto it = ref_vars.find(key);
+  return it != ref_vars.end() ? dynamic_pointer_cast<types::ConfigValue>(it->second) : nullptr;
+}
+
+/// \brief A variable chosen for a token: its name, its value (null if there is none to
+/// substitute) and where the text it replaces ends.
+struct ResolvedVar {
+  std::string key;
+  std::shared_ptr<types::ConfigValue> value;
+  std::size_t token_end;
+};
+
+auto varKey(const std::string& input, std::size_t begin, std::size_t end) -> std::string {
+  return std::string("$").append(input, begin, end - begin);
+}
+
+/// \brief Picks the variable a token names, applying the '_' fallback described above.
+auto resolveVar(const std::string& input, const VarToken& token, const types::RefMap& ref_vars)
+    -> ResolvedVar {
+  ResolvedVar resolved{.key = varKey(input, token.name_begin, token.name_end),
+                       .value = nullptr,
+                       .token_end = token.token_end};
+  resolved.value = refVarValue(ref_vars, resolved.key);
+  if (token.braced || ref_vars.contains(resolved.key)) {
+    return resolved;
+  }
+  // Fall back to the longest shorter name that ends just before a '_'.
+  for (auto end = token.name_end - 1; end > token.name_begin; --end) {
+    if (input[end] != '_') {
+      continue;
+    }
+    auto shorter = varKey(input, token.name_begin, end);
+    if (auto value = refVarValue(ref_vars, shorter); value != nullptr) {
+      return {.key = std::move(shorter), .value = std::move(value), .token_end = end};
+    }
+  }
+  return resolved;
+}
+}  // namespace
+
 auto replaceVarInStr(std::string input, const types::RefMap& ref_vars,
                      std::vector<std::string>* used_vars) -> std::optional<std::string> {
   // Before doing any of this, maybe check if there is a "$" in v_value->value, otherwise, no
@@ -290,24 +380,6 @@ auto replaceVarInStr(std::string input, const types::RefMap& ref_vars,
     return std::nullopt;
   }
 
-  // A single left-to-right scan for '$NAME' and '${NAME}', where NAME follows the VAR grammar: an
-  // upper case letter, then any of 'A-Z', '0-9' and '_'.
-  //
-  // '${NAME}' must name a variable exactly. For '$NAME', the longest defined variable wins, so
-  // '$FOOBAR' is the variable '$FOOBAR', never '$FOO' followed by "BAR" (#182), and '$FOOZ' is left
-  // alone when only '$FOO' exists. The one exception: when the whole run of name characters is not
-  // a variable, a '_' may end the name early, so '$V0_suffix' and '$SHOULD_PASS' can still mean
-  // '$V0' and '$SHOULD' followed by text, as they always have.
-  //
-  // A variable that is not defined in `ref_vars`, or whose definition is not a value, is left as
-  // written so later stages can resolve it or report it.
-  const auto is_name_char = [](char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-  };
-  const auto value_of = [&ref_vars](const std::string& key) -> std::shared_ptr<types::ConfigValue> {
-    const auto it = ref_vars.find(key);
-    return it != ref_vars.end() ? dynamic_pointer_cast<types::ConfigValue>(it->second) : nullptr;
-  };
   std::string out;
   out.reserve(input.size());
   std::vector<std::string> used;
@@ -318,49 +390,26 @@ auto replaceVarInStr(std::string input, const types::RefMap& ref_vars,
     if (dollar == std::string::npos) {
       break;
     }
-    const bool braced = dollar + 1 < input.size() && input[dollar + 1] == '{';
-    const auto name_begin = dollar + (braced ? 2 : 1);
-    auto name_end = name_begin;
-    if (name_begin < input.size() && input[name_begin] >= 'A' && input[name_begin] <= 'Z') {
-      while (name_end < input.size() && is_name_char(input[name_end])) {
-        ++name_end;
-      }
-    }
-    const bool closed = name_end < input.size() && input[name_end] == '}';
-    if (name_end == name_begin || (braced && !closed)) {
+    const auto token = scanVar(input, dollar);
+    if (!token.has_value()) {
       // Not a variable at all: keep the '$' and carry on after it.
       out.push_back('$');
       pos = dollar + 1;
       continue;
     }
 
-    auto key = std::string("$").append(input, name_begin, name_end - name_begin);
-    auto rv = value_of(key);
-    auto token_end = braced ? name_end + 1 : name_end;
-    if (!braced && !ref_vars.contains(key)) {
-      // Fall back to the longest shorter name that ends just before a '_'.
-      for (auto end = name_end - 1; rv == nullptr && end > name_begin; --end) {
-        if (input[end] == '_') {
-          auto shorter = std::string("$").append(input, name_begin, end - name_begin);
-          if (auto shorter_rv = value_of(shorter); shorter_rv != nullptr) {
-            key = std::move(shorter);
-            rv = std::move(shorter_rv);
-            token_end = end;
-          }
-        }
-      }
-    }
-    if (rv == nullptr) {
+    auto var = resolveVar(input, *token, ref_vars);
+    if (var.value == nullptr) {
       logger::trace(" -- '{}' is not a value in the reference vars. Leaving it as is.",
-                    input.substr(dollar, token_end - dollar));
-      out.append(input, dollar, token_end - dollar);
+                    input.substr(dollar, var.token_end - dollar));
+      out.append(input, dollar, var.token_end - dollar);
     } else {
       // Strip off any leading or trailing quotes from the replacement value. If the replacement
       // value is not a string, this is a no-op.
-      out.append(utils::trim(rv->value, "\\\""));
-      used.push_back(std::move(key));
+      out.append(utils::trim(var.value->value, "\\\""));
+      used.push_back(std::move(var.key));
     }
-    pos = token_end;
+    pos = var.token_end;
   }
   logger::debug("out: {}", out);
 
