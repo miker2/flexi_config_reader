@@ -840,8 +840,8 @@ reference p as foo {
 
 TEST(ConfigParse, ExpressionRefVarOrigins) {
   setLevel(flexi_cfg::logger::Severity::INFO);
-  // '$FOO' is a prefix of '$FOO2'. VAR substitution replaces '$FOO' first (see
-  // ConfigHelpers.replaceVarInStr), so 'expr' is '{{ 12 * 2 }}' and only '$FOO' contributed to it.
+  // '$FOO' is a prefix of '$FOO2'. VAR substitution takes the longest name (#182), so 'expr' is
+  // '{{ 5 * 2 }}' and only '$FOO2' contributed to it.
   // Only the reference vars that were actually substituted may be reported as origins.
   constexpr std::string_view cfg_str = R"(proto p {
   expr = {{ $FOO2 * 2 }}
@@ -856,7 +856,7 @@ reference p as r {
 }
 )";
   const auto cfg = flexi_cfg::Parser::parseFromString(cfg_str, "collide.cfg");
-  EXPECT_FLOAT_EQ(cfg.getValue<float>("r.expr"), 24.F);
+  EXPECT_FLOAT_EQ(cfg.getValue<float>("r.expr"), 10.F);
   EXPECT_FLOAT_EQ(cfg.getValue<float>("r.both"), 4.F);
 
   std::stringstream ss;
@@ -864,11 +864,79 @@ reference p as r {
   const std::string output = ss.str();
   // The chains start with the proto and the reference (line 6), followed by the vars used.
   EXPECT_THAT(output, testing::ContainsRegex(
-                          R"(expr = 24\.000000  # collide\.cfg:2 \(from [^)]*collide\.cfg:6 <- )"
-                          R"(collide\.cfg:7\))"));
+                          R"(expr = 10\.000000  # collide\.cfg:2 \(from [^)]*collide\.cfg:6 <- )"
+                          R"(collide\.cfg:8\))"));
   EXPECT_THAT(output, testing::ContainsRegex(
                           R"(both = 4\.000000  # collide\.cfg:3 \(from [^)]*collide\.cfg:6 <- )"
                           R"(collide\.cfg:9 <- collide\.cfg:7\))"));
+}
+
+// Issue #182: a reference var whose name is a prefix of another's must not be substituted inside
+// the longer name. '$FOO' used to replace the front of '$FOOBAR', giving "oneBAR".
+TEST(ConfigParse, RefVarPrefixOfAnotherIsNotSubstitutedInside) {
+  setLevel(flexi_cfg::logger::Severity::INFO);
+  constexpr std::string_view cfg_str = R"(struct src {
+  struct a {
+    ab = 20
+    c = 10
+  }
+}
+
+proto p {
+  plain = "$FOO and $FOOBAR"
+  braced = "${FOO}-${FOOBAR}"
+  mixed = "$FOO/${FOOBAR}/$FOOBAR"
+  expr = {{ $X * $XY }}
+  lookup = $(src.$K.$KEY)
+  lookup_short = $(src.$K.c)
+}
+
+reference p as r {
+  $FOO = "one"
+  $FOOBAR = "two"
+  $X = 2
+  $XY = 5
+  $K = "a"
+  $KEY = "ab"
+}
+)";
+  const auto cfg = flexi_cfg::Parser::parseFromString(cfg_str, "issue182.cfg");
+  EXPECT_EQ(cfg.getValue<std::string>("r.plain"), "one and two");
+  EXPECT_EQ(cfg.getValue<std::string>("r.braced"), "one-two");
+  EXPECT_EQ(cfg.getValue<std::string>("r.mixed"), "one/two/two");
+  EXPECT_FLOAT_EQ(cfg.getValue<float>("r.expr"), 10.F);
+  EXPECT_EQ(cfg.getValue<int>("r.lookup"), 20);
+  EXPECT_EQ(cfg.getValue<int>("r.lookup_short"), 10);
+}
+
+TEST(ConfigParse, UnknownRefVarSharingAPrefixStaysUnresolved) {
+  setLevel(flexi_cfg::logger::Severity::INFO);
+  // Only '$FOO' is defined. '$FOOZ' is a different, undefined variable, not '$FOO' followed by "Z".
+  {
+    constexpr std::string_view cfg_str = R"(proto p {
+  s = "$FOOZ"
+}
+
+reference p as r {
+  $FOO = "one"
+}
+)";
+    const auto cfg = flexi_cfg::Parser::parseFromString(cfg_str, "issue182.cfg");
+    EXPECT_EQ(cfg.getValue<std::string>("r.s"), "$FOOZ");
+  }
+  {
+    constexpr std::string_view cfg_str = R"(proto p {
+  e = {{ $FOOZ * 2 }}
+}
+
+reference p as r {
+  $FOO = 1
+}
+)";
+    // The unresolved VAR is reported. (Today that report is a bare 'map::at', see #184, so only
+    // the fact that it throws is checked here.)
+    EXPECT_THROW(flexi_cfg::Parser::parseFromString(cfg_str, "issue182.cfg"), std::exception);
+  }
 }
 
 TEST(ConfigParse, LocSkipsRedundantOrigins) {

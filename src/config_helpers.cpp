@@ -5,12 +5,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
-#include <range/v3/algorithm/find.hpp>
-#include <range/v3/range/conversion.hpp>
 #include <range/v3/view/drop_last.hpp>
-#include <range/v3/view/map.hpp>
-#include <range/v3/view/set_algorithm.hpp>
-#include <regex>
 #include <span>
 #include <string>
 #include <unordered_set>
@@ -64,44 +59,41 @@ auto checkForErrors(const types::CfgMap& cfg1, const types::CfgMap& cfg2, const 
   return dict_count == 2;  // All good if both are dictionaries (for now);
 }
 
-/* Merge dictionaries recursively and keep all nested keys combined between the two dictionaries.
- * Any key/value pairs that already exist in the leaves of cfg1 will be overwritten by the same
- * key/value pairs from cfg2. */
-auto mergeNestedMaps(const types::CfgMap& cfg1, const types::CfgMap& cfg2) -> types::CfgMap {
-  // Get sorted keys from both configs
-  auto keys1 = cfg1 | ranges::views::keys | ranges::to<std::vector<std::string>>;
-  auto keys2 = cfg2 | ranges::views::keys | ranges::to<std::vector<std::string>>;
-  std::sort(keys1.begin(), keys1.end());
-  std::sort(keys2.begin(), keys2.end());
-
-  const auto common_keys = ranges::views::set_intersection(keys1, keys2);
-
-  for (const auto& k : common_keys) {
-    checkForErrors(cfg1, cfg2, k);
-  }
-
-  // This over-writes the top level keys in dict1 with dict2. If there are
-  // nested dictionaries, we need to handle these appropriately.
-  types::CfgMap cfg_out{};
-  std::copy(std::begin(cfg1), std::end(cfg1), std::inserter(cfg_out, cfg_out.end()));
-  std::copy(std::begin(cfg2), std::end(cfg2), std::inserter(cfg_out, cfg_out.end()));
-  for (const auto& el : cfg_out) {
-    const auto& key = el.first;
-    if (ranges::find(std::begin(common_keys), std::end(common_keys), key) !=
-        std::end(common_keys)) {
-      // Find any values in the top-level keys that are also dictionaries.
-      // Call this function recursively.
-      if (isStructLike(cfg1.at(key)) && isStructLike(cfg2.at(key))) {
-        // This means that both the element found in `cfg_out[key]` and those in `cfg1[key]` and
-        // `cfg2[key]` are all struct-like elements. We need to convert them all so we can operate
-        // on them.
-        dynamic_pointer_cast<types::ConfigStructLike>(cfg_out[key])->data =
-            mergeNestedMaps(dynamic_pointer_cast<types::ConfigStructLike>(cfg1.at(key))->data,
-                            dynamic_pointer_cast<types::ConfigStructLike>(cfg2.at(key))->data);
-      }
+void mergeNestedMapsInto(types::CfgMap& dst, const types::CfgMap& src) {
+  // Validate every shared key before changing anything, in sorted order, so a config with several
+  // conflicts at this level reports the same one it always has.
+  std::vector<std::string> common_keys;
+  for (const auto& kv : src) {
+    if (dst.contains(kv.first)) {
+      common_keys.push_back(kv.first);
     }
   }
+  std::sort(common_keys.begin(), common_keys.end());
+  for (const auto& k : common_keys) {
+    checkForErrors(dst, src, k);
+  }
 
+  // Keys new to `dst` are appended in `src`'s order. A shared key keeps `dst`'s node, which
+  // `checkForErrors` has established is a struct-like of the same type as `src`'s, and the two are
+  // merged recursively.
+  // NOTE: Only `contains`, `at` and `operator[]` are used on `dst`: they are hash lookups, whereas
+  // `ordered_map::find` and `insert` also scan the whole key order to build an iterator.
+  for (const auto& kv : src) {
+    if (!dst.contains(kv.first)) {
+      dst[kv.first] = kv.second;
+      continue;
+    }
+    const auto& existing = dst.at(kv.first);
+    if (isStructLike(existing) && isStructLike(kv.second)) {
+      mergeNestedMapsInto(dynamic_pointer_cast<types::ConfigStructLike>(existing)->data,
+                          dynamic_pointer_cast<types::ConfigStructLike>(kv.second)->data);
+    }
+  }
+}
+
+auto mergeNestedMaps(const types::CfgMap& cfg1, const types::CfgMap& cfg2) -> types::CfgMap {
+  types::CfgMap cfg_out = cfg1;
+  mergeNestedMapsInto(cfg_out, cfg2);
   return cfg_out;
 }
 
@@ -287,6 +279,96 @@ auto structFromReference(std::shared_ptr<types::ConfigReference>& ref,
   return struct_out;
 }
 
+namespace {
+// Variable substitution in strings, expressions and value lookups: one left-to-right scan for
+// '$NAME' and '${NAME}', where NAME follows the VAR grammar: an upper case letter, then any of
+// 'A-Z', '0-9' and '_'.
+//
+// '${NAME}' must name a variable exactly. For '$NAME', the longest defined variable wins, so
+// '$FOOBAR' is the variable '$FOOBAR', never '$FOO' followed by "BAR" (#182), and '$FOOZ' is left
+// alone when only '$FOO' exists. The one exception: when the whole run of name characters is not
+// a variable, a '_' may end the name early, so '$V0_suffix' and '$SHOULD_PASS' can still mean
+// '$V0' and '$SHOULD' followed by text, as they always have.
+//
+// A variable that is not defined in `ref_vars`, or whose definition is not a value, is left as
+// written so later stages can resolve it or report it.
+
+/// \brief Where a '$NAME' or '${NAME}' token sits in the input.
+struct VarToken {
+  std::size_t name_begin;  ///< First character of NAME.
+  std::size_t name_end;    ///< One past the last character of NAME.
+  std::size_t token_end;   ///< One past the token, including any closing '}'.
+  bool braced;
+};
+
+auto isVarNameChar(char c) -> bool {
+  return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+/// \brief Reads the token starting at the '$' found at `dollar`.
+/// \return The token, or nothing if the '$' does not start a variable.
+auto scanVar(const std::string& input, std::size_t dollar) -> std::optional<VarToken> {
+  const bool braced = dollar + 1 < input.size() && input[dollar + 1] == '{';
+  const auto name_begin = dollar + (braced ? 2 : 1);
+  auto name_end = name_begin;
+  if (name_begin < input.size() && input[name_begin] >= 'A' && input[name_begin] <= 'Z') {
+    while (name_end < input.size() && isVarNameChar(input[name_end])) {
+      ++name_end;
+    }
+  }
+  const bool closed = name_end < input.size() && input[name_end] == '}';
+  if (name_end == name_begin || (braced && !closed)) {
+    return std::nullopt;
+  }
+  return VarToken{.name_begin = name_begin,
+                  .name_end = name_end,
+                  .token_end = braced ? name_end + 1 : name_end,
+                  .braced = braced};
+}
+
+/// \brief The value `key` is defined as, or null if it is undefined or not a value.
+auto refVarValue(const types::RefMap& ref_vars, const std::string& key)
+    -> std::shared_ptr<types::ConfigValue> {
+  const auto it = ref_vars.find(key);
+  return it != ref_vars.end() ? dynamic_pointer_cast<types::ConfigValue>(it->second) : nullptr;
+}
+
+/// \brief A variable chosen for a token: its name, its value (null if there is none to
+/// substitute) and where the text it replaces ends.
+struct ResolvedVar {
+  std::string key;
+  std::shared_ptr<types::ConfigValue> value;
+  std::size_t token_end;
+};
+
+auto varKey(const std::string& input, std::size_t begin, std::size_t end) -> std::string {
+  return std::string("$").append(input, begin, end - begin);
+}
+
+/// \brief Picks the variable a token names, applying the '_' fallback described above.
+auto resolveVar(const std::string& input, const VarToken& token, const types::RefMap& ref_vars)
+    -> ResolvedVar {
+  ResolvedVar resolved{.key = varKey(input, token.name_begin, token.name_end),
+                       .value = nullptr,
+                       .token_end = token.token_end};
+  resolved.value = refVarValue(ref_vars, resolved.key);
+  if (token.braced || ref_vars.contains(resolved.key)) {
+    return resolved;
+  }
+  // Fall back to the longest shorter name that ends just before a '_'.
+  for (auto end = token.name_end - 1; end > token.name_begin; --end) {
+    if (input[end] != '_') {
+      continue;
+    }
+    auto shorter = varKey(input, token.name_begin, end);
+    if (auto value = refVarValue(ref_vars, shorter); value != nullptr) {
+      return {.key = std::move(shorter), .value = std::move(value), .token_end = end};
+    }
+  }
+  return resolved;
+}
+}  // namespace
+
 auto replaceVarInStr(std::string input, const types::RefMap& ref_vars,
                      std::vector<std::string>* used_vars) -> std::optional<std::string> {
   // Before doing any of this, maybe check if there is a "$" in v_value->value, otherwise, no
@@ -298,34 +380,44 @@ auto replaceVarInStr(std::string input, const types::RefMap& ref_vars,
     return std::nullopt;
   }
 
-  auto out = std::move(input);
-  // Find instances of 'ref_vars' in 'input' and replace.
-  for (const auto& rkv : ref_vars) {
-    const auto& rk = rkv.first;
-    auto rv = dynamic_pointer_cast<types::ConfigValue>(rkv.second);
-    // Only continue if the k/v pair contains a value (i.e. not a kValueLookup or kVar)
-    if (rv == nullptr) {
-      logger::trace(" -- rK: {} is of type {} and does not contain a string. Skipping...", rk,
-                    rkv.second->type);
+  std::string out;
+  out.reserve(input.size());
+  std::vector<std::string> used;
+  std::size_t pos = 0;
+  while (pos < input.size()) {
+    const auto dollar = input.find('$', pos);
+    out.append(input, pos, dollar == std::string::npos ? std::string::npos : dollar - pos);
+    if (dollar == std::string::npos) {
+      break;
+    }
+    const auto token = scanVar(input, dollar);
+    if (!token.has_value()) {
+      // Not a variable at all: keep the '$' and carry on after it.
+      out.push_back('$');
+      pos = dollar + 1;
       continue;
     }
-    logger::debug("v: {}, rk: {}, rv: {}", out, rk, rkv.second);
 
-    // Strip off any leading or trailing quotes from the replacement value. If the replacement
-    // value is not a string, this is a no-op.
-    const auto replacement = utils::trim(rv->value, "\\\"");
-    const auto before = out;
-    // Look for `rk` (escape leading '$') in `out` and replace them with 'replacement'
-    out = std::regex_replace(out, std::regex(std::string("\\").append(rk)), replacement);
-    // Turn the $VAR version into ${VAR} in case that is used within a string as well. Throw
-    // in escape characters as this will be used in a regular expression.
-    const auto bracket_var = std::regex_replace(rk, std::regex("\\$(.+)"), R"(\$\{$1\})");
-    logger::debug("v: {}, rk: {}, rv: {}", out, bracket_var, rkv.second);
-    out = std::regex_replace(out, std::regex(bracket_var), replacement);
-    logger::debug("out: {}", out);
-    if (used_vars != nullptr && out != before) {
-      used_vars->push_back(rk);
+    auto var = resolveVar(input, *token, ref_vars);
+    if (var.value == nullptr) {
+      logger::trace(" -- '{}' is not a value in the reference vars. Leaving it as is.",
+                    input.substr(dollar, var.token_end - dollar));
+      out.append(input, dollar, var.token_end - dollar);
+    } else {
+      // Strip off any leading or trailing quotes from the replacement value. If the replacement
+      // value is not a string, this is a no-op.
+      out.append(utils::trim(var.value->value, "\\\""));
+      used.push_back(std::move(var.key));
     }
+    pos = var.token_end;
+  }
+  logger::debug("out: {}", out);
+
+  if (used_vars != nullptr) {
+    // Each variable is reported once, in `ref_vars` order, however often and wherever it was used.
+    std::sort(used.begin(), used.end());
+    used.erase(std::unique(used.begin(), used.end()), used.end());
+    used_vars->insert(used_vars->end(), used.begin(), used.end());
   }
   return out;
 }
