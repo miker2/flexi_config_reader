@@ -182,7 +182,7 @@ struct action<VALUE> {
       // NOTE: This should never happen! This probably means that an action corresponding to a token
       // is missing.
       const auto pre_post = std::string(10, '!');
-      logger::error("{0} Action for token (corresponding to {} - {}:{}) appears to be missing {0}",
+      logger::error("{0} Action for token (corresponding to {1} - {2}:{3}) seems to be missing {0}",
                     pre_post, in.string(), in.position().source, in.position().line);
       throw std::logic_error(
           "The 'VALUE' action should never be executed on a nullptr! This is likely the result of "
@@ -193,7 +193,7 @@ struct action<VALUE> {
       // of this type when parsing a file. This is likely the result of an ill-formed action.
       const auto pre_post = std::string(10, '!');
       logger::error(
-          "{0} Action for token at {}:{} resulted in {} type. This is the result of a "
+          "{0} Action for token at {1}:{2} resulted in {3} type. This is the result of a "
           "misconfigured action that is a child of the `VALUE` token. {0}",
           pre_post, in.position().source, in.position().line, out.obj_res->type);
       throw std::logic_error(

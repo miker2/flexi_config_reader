@@ -462,14 +462,24 @@ TEST(ConfigHelpers, replaceVarInStrUsedVars) {
   }
 
   {
-    // '$FOO' is a prefix of '$FOO2'. Substitution replaces '$FOO' first, so '$FOO2' is never
-    // substituted and must not be reported, even though its name appears in the input.
+    // '$FOO' is a prefix of '$FOO2', but the longest name wins (#182): only '$FOO2' is substituted,
+    // so only '$FOO2' is reported.
     const flexi_cfg::config::types::RefMap ref_vars = {{"$FOO", value("1")}, {"$FOO2", value("5")}};
     std::vector<std::string> used_vars;
     const auto output =
         flexi_cfg::config::helpers::replaceVarInStr("{{ $FOO2 * 2 }}", ref_vars, &used_vars);
-    EXPECT_EQ(output, "{{ 12 * 2 }}");
-    EXPECT_EQ(used_vars, std::vector<std::string>({"$FOO"}));
+    EXPECT_EQ(output, "{{ 5 * 2 }}");
+    EXPECT_EQ(used_vars, std::vector<std::string>({"$FOO2"}));
+  }
+
+  {
+    // A var used several times, in both forms, is reported once, in name order.
+    const flexi_cfg::config::types::RefMap ref_vars = {{"$A", value("1")}, {"$B", value("2")}};
+    std::vector<std::string> used_vars;
+    const auto output =
+        flexi_cfg::config::helpers::replaceVarInStr("$B ${A} $B ${B}", ref_vars, &used_vars);
+    EXPECT_EQ(output, "2 1 2 2");
+    EXPECT_EQ(used_vars, std::vector<std::string>({"$A", "$B"}));
   }
 
   {
@@ -481,6 +491,42 @@ TEST(ConfigHelpers, replaceVarInStrUsedVars) {
     EXPECT_EQ(output, "{{ $BAR * 2 }}");
     EXPECT_TRUE(used_vars.empty());
   }
+}
+
+// Issue #182: a var whose name is a prefix of another's must not be substituted inside the longer
+// name.
+TEST(ConfigHelpers, replaceVarInStrPrefixOfAnotherVar) {
+  const auto value = [](const std::string& v) {
+    return std::make_shared<flexi_cfg::config::types::ConfigValue>(v, kValue);
+  };
+  const auto replace = [](const std::string& input,
+                          const flexi_cfg::config::types::RefMap& ref_vars) {
+    return flexi_cfg::config::helpers::replaceVarInStr(input, ref_vars);
+  };
+  const flexi_cfg::config::types::RefMap ref_vars = {{"$FOO", value(R"("one")")},
+                                                     {"$FOOBAR", value(R"("two")")}};
+
+  EXPECT_EQ(replace("$FOO and $FOOBAR", ref_vars), "one and two");
+  EXPECT_EQ(replace("$FOOBAR and $FOO", ref_vars), "two and one");
+  EXPECT_EQ(replace("${FOO}-${FOOBAR}", ref_vars), "one-two");
+  EXPECT_EQ(replace("$FOO/${FOOBAR}/$FOOBAR", ref_vars), "one/two/two");
+  EXPECT_EQ(replace("{{ $X * $XY }}", {{"$X", value("2")}, {"$XY", value("5")}}), "{{ 2 * 5 }}");
+  EXPECT_EQ(replace("$(src.$K.$KEY)", {{"$K", value(R"("a")")}, {"$KEY", value(R"("b")")}}),
+            "$(src.a.b)");
+
+  // An undefined var that merely starts with a defined one's name is left alone, not turned into
+  // "oneZ", so later stages can report it.
+  EXPECT_EQ(replace("$FOOZ", ref_vars), "$FOOZ");
+  EXPECT_EQ(replace("${FOOZ}", ref_vars), "${FOOZ}");
+  EXPECT_EQ(replace("$FOOBARZ and $FOO", ref_vars), "$FOOBARZ and one");
+
+  // A '_' may still end a name early when the whole run is not a var, as it always could.
+  EXPECT_EQ(replace("name_$FOO_$FOOBAR", ref_vars), "name_one_two");
+  // ...but not when the whole run is itself defined.
+  EXPECT_EQ(replace("$FOO_X", {{"$FOO", value("1")}, {"$FOO_X", value("2")}}), "2");
+
+  // Not variables at all: no upper case letter after '$', or an unclosed brace.
+  EXPECT_EQ(replace("$ $1 $foo ${FOO $", ref_vars), "$ $1 $foo ${FOO $");
 }
 
 // TODO(miker2): Test for replaceProtoVar

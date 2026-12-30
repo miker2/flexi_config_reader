@@ -41,9 +41,17 @@ auto isStructLike(const types::BasePtr& el) -> bool;
 auto checkForErrors(const types::CfgMap& cfg1, const types::CfgMap& cfg2, const std::string& key)
     -> bool;
 
-/* Merge dictionaries recursively and keep all nested keys combined between the two dictionaries.
- * Any key/value pairs that already exist in the leaves of cfg1 will be overwritten by the same
- * key/value pairs from cfg2. */
+/// \brief Merges `src` into `dst` recursively, in place.
+///
+/// Keys only in `src` are appended to `dst` in `src`'s order. A key in both must name struct-likes
+/// of the same type in each (see `checkForErrors`, which throws otherwise); their contents are
+/// merged the same way. Struct nodes already in `dst` are modified, not copied.
+void mergeNestedMapsInto(types::CfgMap& dst, const types::CfgMap& src);
+
+/// \brief Returns `cfg1` with `cfg2` merged into it (see `mergeNestedMapsInto`).
+///
+/// The top-level map is a copy, but nested struct nodes are shared with `cfg1`, and those are
+/// modified by the merge.
 auto mergeNestedMaps(const types::CfgMap& cfg1, const types::CfgMap& cfg2) -> types::CfgMap;
 
 auto structFromReference(std::shared_ptr<types::ConfigReference>& ref,

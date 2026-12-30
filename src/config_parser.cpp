@@ -90,19 +90,18 @@ auto mergeNested(const std::vector<flexi_cfg::config::types::CfgMap>& in)
     return {};
   }
 
-  // This whole function is quite inefficient, but it works, which is a start:
-
   // Start with the first element:
   flexi_cfg::config::types::CfgMap squashed_cfg = in[0];
 
-  // Accumulate all of the other elements of the vector into the CfgMap.
+  // Accumulate all of the other elements of the vector into the CfgMap, in place. Each element is
+  // walked once; the accumulated map is never copied.
   for (const auto& cfg : ranges::views::tail(in)) {
     flexi_cfg::logger::trace(
         "======= Working on merging: =======\n{}\n"
         "++++++++++++++ and ++++++++++++++++\n{}",
         fmt::join(squashed_cfg, "\n"), fmt::join(cfg, "\n"));
 
-    squashed_cfg = flexi_cfg::config::helpers::mergeNestedMaps(squashed_cfg, cfg);
+    flexi_cfg::config::helpers::mergeNestedMapsInto(squashed_cfg, cfg);
 
     flexi_cfg::logger::trace(
         "++++++++++++ result +++++++++++++++\n{}\n"
@@ -149,11 +148,9 @@ auto Parser::parseFromString(std::string_view cfg_string, std::string_view sourc
 }
 
 auto Parser::resolveConfig(config::ActionData& state) -> const config::types::CfgMap& {
-  config::types::CfgMap flat{};
   for (const auto& e : state.cfg_res) {
-    flat = flattenAndFindProtos(e, "", flat);
+    collectProtos(e, "");
   }
-  logger::debug("Flattened: \n {}", fmt::join(flat, "\n "));
 
   logger::debug("Protos: \n  {}", fmt::join(protos_ | ranges::views::keys, "\n  "));
 
@@ -201,8 +198,7 @@ auto Parser::resolveConfig(config::ActionData& state) -> const config::types::Cf
   return cfg_data_;
 }
 
-auto Parser::flattenAndFindProtos(const config::types::CfgMap& in, const std::string& base_name,
-                                  config::types::CfgMap flattened) -> config::types::CfgMap {
+void Parser::collectProtos(const config::types::CfgMap& in, const std::string& base_name) {
   for (const auto& e : in) {
     const auto new_name = utils::join({base_name, e.first}, ".");
     const auto struct_like = dynamic_pointer_cast<config::types::ConfigStructLike>(e.second);
@@ -223,12 +219,9 @@ auto Parser::flattenAndFindProtos(const config::types::CfgMap& in, const std::st
         }
         protos_[new_name] = std::move(proto);
       }
-      flattened = flattenAndFindProtos(struct_like->data, new_name, flattened);
-    } else {
-      flattened[new_name] = e.second;
+      collectProtos(struct_like->data, new_name);
     }
   }
-  return flattened;
 }
 
 void Parser::resolveReferences(config::types::CfgMap& cfg_map, const std::string& base_name,
