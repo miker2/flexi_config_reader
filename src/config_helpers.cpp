@@ -13,6 +13,7 @@
 #include "flexi_cfg/config/actions.h"
 #include "flexi_cfg/config/classes.h"
 #include "flexi_cfg/config/exceptions.h"
+#include "flexi_cfg/config/grammar.h"
 #include "flexi_cfg/config/helpers.h"
 #include "flexi_cfg/config/parser-internal.h"
 #include "flexi_cfg/logger.h"
@@ -281,8 +282,8 @@ auto structFromReference(std::shared_ptr<types::ConfigReference>& ref,
 
 namespace {
 // Variable substitution in strings, expressions and value lookups: one left-to-right scan for
-// '$NAME' and '${NAME}', where NAME follows the VAR grammar: an upper case letter, then any of
-// 'A-Z', '0-9' and '_'.
+// '$NAME' and '${NAME}'. What counts as a variable is decided by the grammar's own `config::VAR`
+// rule, so it cannot drift from what the parser accepts.
 //
 // '${NAME}' must name a variable exactly. For '$NAME', the longest defined variable wins, so
 // '$FOOBAR' is the variable '$FOOBAR', never '$FOO' followed by "BAR" (#182), and '$FOOZ' is left
@@ -301,28 +302,22 @@ struct VarToken {
   bool braced;
 };
 
-auto isVarNameChar(char c) -> bool {
-  return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-}
-
 /// \brief Reads the token starting at the '$' found at `dollar`.
 /// \return The token, or nothing if the '$' does not start a variable.
 auto scanVar(const std::string& input, std::size_t dollar) -> std::optional<VarToken> {
-  const bool braced = dollar + 1 < input.size() && input[dollar + 1] == '{';
-  const auto name_begin = dollar + (braced ? 2 : 1);
-  auto name_end = name_begin;
-  if (name_begin < input.size() && input[name_begin] >= 'A' && input[name_begin] <= 'Z') {
-    while (name_end < input.size() && isVarNameChar(input[name_end])) {
-      ++name_end;
-    }
-  }
-  const bool closed = name_end < input.size() && input[name_end] == '}';
-  if (name_end == name_begin || (braced && !closed)) {
+  // A view over the rest of the string; nothing is copied or allocated. PEGTL generates the
+  // matching code for `config::VAR` at compile time, so there is no parser object to keep around.
+  peg::memory_input<peg::tracking_mode::lazy, peg::eol::lf_crlf, const char*> in(
+      input.data() + dollar, input.data() + input.size(), "VAR");
+  if (!peg::parse<config::VAR>(in)) {
     return std::nullopt;
   }
-  return VarToken{.name_begin = name_begin,
-                  .name_end = name_end,
-                  .token_end = braced ? name_end + 1 : name_end,
+  const auto token_end = dollar + static_cast<std::size_t>(in.current() - (input.data() + dollar));
+  // VAR matched, so the character after the '$' exists: '{' for '${NAME}', else NAME's first.
+  const bool braced = input[dollar + 1] == '{';
+  return VarToken{.name_begin = dollar + (braced ? 2 : 1),
+                  .name_end = braced ? token_end - 1 : token_end,
+                  .token_end = token_end,
                   .braced = braced};
 }
 
